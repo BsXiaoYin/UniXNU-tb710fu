@@ -11,7 +11,13 @@
 #include <IOKit/IOLib.h>
 #include <libkern/crypto/sha2.h>
 #include "QcomMdt.h"
+#include "Tb710fuIrisFirmware.h"
 #include "Tb710fuIrisVfsFirmware.h"
+
+/* Boot-addon reader from Tb710fuAdsp/Tb710fuAdspFirmware.c (weak: the Iris archive also links alone). */
+extern int tb710fu_fw_open_addon_path(const char *path, void **handle, uint64_t *size) __attribute__((weak_import));
+extern int tb710fu_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
+extern void tb710fu_fw_close(void *handle) __attribute__((weak_import));
 
 static int read_image(void *ctx, uint64_t offset, void *dest, size_t size)
 {
@@ -20,40 +26,75 @@ static int read_image(void *ctx, uint64_t offset, void *dest, size_t size)
     return 0;
 }
 
+/* The runtime file on Data is preferred. When it is not installed there, use the Lenovo image
+ * the build already staged in the boot addon (same video-firmware.3.4 build); the digest check
+ * below accepts either pin and rejects anything else. */
+static int read_addon_firmware(uint8_t **file)
+{
+    if (!tb710fu_fw_open_addon_path || !tb710fu_fw_read || !tb710fu_fw_close) return ENOTSUP;
+    void *handle = NULL;
+    uint64_t size = 0;
+    int error = tb710fu_fw_open_addon_path(TB710FU_IRIS_ADDON_PATH, &handle, &size);
+    if (error) return error;
+    if (size != TB710FU_IRIS_FILE_BYTES) {
+        tb710fu_fw_close(handle);
+        return EFTYPE;
+    }
+    uint8_t *buffer = IOMallocData(TB710FU_IRIS_FILE_BYTES);
+    if (!buffer) {
+        tb710fu_fw_close(handle);
+        return ENOMEM;
+    }
+    error = tb710fu_fw_read(handle, 0, buffer, TB710FU_IRIS_FILE_BYTES);
+    tb710fu_fw_close(handle);
+    if (error) {
+        IOFreeData(buffer, TB710FU_IRIS_FILE_BYTES);
+        return error;
+    }
+    *file = buffer;
+    return 0;
+}
+
 int tb710fu_iris_read_vfs_firmware(struct Tb710fuIrisVfsFirmware *fw)
 {
     static const uint8_t expected[] = TB710FU_IRIS_SHA256;
+    static const uint8_t archived[] = TB710FU_IRIS_ADDON_SHA256;
     vnode_t root = vfs_rootvnode();
     if (!root) return EAGAIN;
     vnode_put(root);
     vnode_t vnode = NULLVP;
     vfs_context_t ctx = vfs_context_kernel();
     int error = vnode_open(TB710FU_IRIS_VFS_PATH, FREAD, 0, 0, &vnode, ctx);
-    if (error) return error;
-    struct vnode_attr attr;
-    VATTR_INIT(&attr);
-    VATTR_WANTED(&attr, va_data_size);
-    error = vnode_getattr(vnode, &attr, ctx);
-    if (!error && (vnode_vtype(vnode) != VREG || !VATTR_IS_SUPPORTED(&attr, va_data_size) ||
-                   attr.va_data_size != TB710FU_IRIS_FILE_BYTES)) error = EFTYPE;
-    if (!error) {
-        fw->file = IOMallocData(TB710FU_IRIS_FILE_BYTES);
-        if (!fw->file) error = ENOMEM;
+    if (error == ENOENT || error == ENOTDIR) {
+        error = read_addon_firmware(&fw->file);
+        if (error) return error;
+    } else {
+        if (error) return error;
+        struct vnode_attr attr;
+        VATTR_INIT(&attr);
+        VATTR_WANTED(&attr, va_data_size);
+        error = vnode_getattr(vnode, &attr, ctx);
+        if (!error && (vnode_vtype(vnode) != VREG || !VATTR_IS_SUPPORTED(&attr, va_data_size) ||
+                       attr.va_data_size != TB710FU_IRIS_FILE_BYTES)) error = EFTYPE;
+        if (!error) {
+            fw->file = IOMallocData(TB710FU_IRIS_FILE_BYTES);
+            if (!fw->file) error = ENOMEM;
+        }
+        if (!error) {
+            int resid = (int)TB710FU_IRIS_FILE_BYTES;
+            error = vn_rdwr(UIO_READ, vnode, (caddr_t)fw->file, (int)TB710FU_IRIS_FILE_BYTES, 0, UIO_SYSSPACE,
+                            IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+            if (!error && resid) error = EIO;
+        }
+        vnode_close(vnode, FREAD, ctx);
+        if (error) return error;
     }
-    if (!error) {
-        int resid = (int)TB710FU_IRIS_FILE_BYTES;
-        error = vn_rdwr(UIO_READ, vnode, (caddr_t)fw->file, (int)TB710FU_IRIS_FILE_BYTES, 0, UIO_SYSSPACE,
-                        IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
-        if (!error && resid) error = EIO;
-    }
-    vnode_close(vnode, FREAD, ctx);
-    if (error) return error;
     SHA256_CTX hash;
     uint8_t digest[32];
     SHA256_Init(&hash);
     SHA256_Update(&hash, fw->file, TB710FU_IRIS_FILE_BYTES);
     SHA256_Final(digest, &hash);
-    if (memcmp(expected, digest, sizeof(digest))) return EFTYPE;
+    if (memcmp(expected, digest, sizeof(digest)) && memcmp(archived, digest, sizeof(digest))) return EFTYPE;
     if (qcom_mdt_parse(&fw->image, TB710FU_IRIS_FILE_BYTES, read_image, fw->file) || !fw->image.relocatable ||
         qcom_mdt_span(&fw->image) > TB710FU_IRIS_REGION_BYTES) return EINVAL;
     for (unsigned i = 0; i < fw->image.count; ++i) {
