@@ -92,7 +92,7 @@ jobs:
           set -euo pipefail
           # /usr/bin/aea and hdiutil ship with macOS. The `ipsw` tool fetches the
           # per-archive key from the URL in the AEA header (ipsw.py:decrypt_aea).
-          brew install blacktop/tap/ipsw
+          brew install blacktop/tap/ipsw openssl@3
           test -x /usr/bin/aea
           test -x /usr/bin/hdiutil
           test -x "$(command -v ipsw)"
@@ -150,14 +150,21 @@ jobs:
           result=subprocess.run(cmd,cwd=src,input=account,capture_output=True)
           if result.returncode:raise SystemExit('Seed generator failed (private output suppressed), exit '+str(result.returncode))
           sys.path.insert(0,str(src/'drivers/DarwinBoot/Test'));import packed_ramdisk as ram
-          b=seed.read_bytes();logical,extents=ram.regions(b)
-          if logical!=120*2**30 or uuid.UUID(vol).bytes not in b or password.encode() in b or (name+'.plist').encode() not in b:raise SystemExit('Seed validation failed')
-          meta=dict(os_image_sha256=os_sha,seed_sha256=hashlib.sha256(b).hexdigest(),seed_bytes=len(b),logical=logical,volume_uuid=vol,auto_login=False,skip_setup=True,run=os.environ['GITHUB_RUN_ID'],commit=os.environ['GITHUB_SHA'])
-          buf=io.BytesIO()
-          with zipfile.ZipFile(buf,'w',compression=zipfile.ZIP_STORED) as z:
-              z.writestr('data.dbr',b);z.writestr('account.json',account);z.writestr('receipt.json',json.dumps(meta))
+          # Stream the seed instead of holding several full copies in RAM:
+          # validate/hash via mmap, zip to a temp file, encrypt from file.
+          import mmap
+          seed_sha=hashlib.sha256()
+          with open(seed,'rb') as fh:
+              with mmap.mmap(fh.fileno(),0,access=mmap.ACCESS_READ) as mm:
+                  logical,extents=ram.regions(mm)
+                  if logical!=120*2**30 or mm.find(uuid.UUID(vol).bytes)<0 or mm.find(password.encode())>=0 or mm.find((name+'.plist').encode())<0:raise SystemExit('Seed validation failed')
+                  for off in range(0,len(mm),8*2**20):seed_sha.update(mm[off:off+8*2**20])
+          meta=dict(os_image_sha256=os_sha,seed_sha256=seed_sha.hexdigest(),seed_bytes=seed.stat().st_size,logical=logical,volume_uuid=vol,auto_login=False,skip_setup=True,run=os.environ['GITHUB_RUN_ID'],commit=os.environ['GITHUB_SHA'])
+          with zipfile.ZipFile('personal.zip','w',compression=zipfile.ZIP_STORED) as z:
+              z.write(seed,'data.dbr');z.writestr('account.json',account);z.writestr('receipt.json',json.dumps(meta))
           openssl=subprocess.check_output(['brew','--prefix','openssl@3'],text=True).strip()+'/bin/openssl'
-          subprocess.run([openssl,'cms','-encrypt','-binary','-aes-256-gcm','-outform','DER','-recip','recipient.pem','-keyopt','rsa_padding_mode:oaep','-keyopt','rsa_oaep_md:sha256','-out','personal.cms'],input=buf.getvalue(),check=True)
+          subprocess.run([openssl,'cms','-encrypt','-binary','-aes-256-gcm','-outform','DER','-recip','recipient.pem','-keyopt','rsa_padding_mode:oaep','-keyopt','rsa_oaep_md:sha256','-in','personal.zip','-out','personal.cms'],check=True)
+          Path('personal.zip').unlink()
           print('Validated and sealed DBRDISK1 envelope')
           PYTHON
       - name: Publish encrypted envelope only
