@@ -58,7 +58,7 @@ defaults:
 jobs:
   seed:
     if: ${{ inputs.build_data_seed && !inputs.build_root_image && !inputs.upload_root_image && !inputs.auto_login && inputs.data_user == '' }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -156,7 +156,7 @@ jobs:
           seed_sha=hashlib.sha256()
           with open(seed,'rb') as fh:
               with mmap.mmap(fh.fileno(),0,access=mmap.ACCESS_READ) as mm:
-                  logical,extents=ram.regions(mm)
+                  logical=ram.regions(mm)[0]
                   if logical!=120*2**30 or mm.find(uuid.UUID(vol).bytes)<0 or mm.find(password.encode())>=0 or mm.find((name+'.plist').encode())<0:raise SystemExit('Seed validation failed')
                   for off in range(0,len(mm),8*2**20):seed_sha.update(mm[off:off+8*2**20])
           meta=dict(os_image_sha256=os_sha,seed_sha256=seed_sha.hexdigest(),seed_bytes=seed.stat().st_size,logical=logical,volume_uuid=vol,auto_login=False,skip_setup=True,run=os.environ['GITHUB_RUN_ID'],commit=os.environ['GITHUB_SHA'])
