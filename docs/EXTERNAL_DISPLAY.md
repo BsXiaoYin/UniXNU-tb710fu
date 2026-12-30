@@ -61,8 +61,10 @@ not a kernel watchdog; don't kill the process during a preview.
   DPCD is read only when advertised. Eligible direct links can fall back
   from HBR3 to HBR2. Published modes must fit the trained link, bridge and
   scanout buffer. A video-start downgrade cannot invalidate published modes.
-- CTL4 uses DMA4/5, LM4/5 and INTF0. SMMU slots 0–7 remain internal; 8–10
-  pin direct surfaces, 11 and 13 alternate staged frames, 12 is for bars.
+- CTL4 uses LM4/5 and INTF0. Split output uses DMA4/5. Single-pixel dock
+  modes prefer DMA2 when free, otherwise DMA4. SMMU slots 0–7 remain
+  internal; 8–10 pin direct surfaces, 11 and 13 alternate staged frames,
+  and 12 is for bars.
   A split output uses shared destination coordinates. Unplug drains the head
   before unmapping backing pages or gating the link clocks.
 - SPI 83 is shared. TOP0 bits 24/25 are external underrun/vblank; bit 27
@@ -83,7 +85,10 @@ unit and scanout helpers against a host register model, including EDIDs,
 polarity, training failures, split output, swap lifetime, stale hotplug,
 stalled flushes, first-frame handling and clock-gated reads. Source checks
 for the framebuffer ABI do not execute IOKit. The macOS native build audits
-the compiled objects; only hardware can confirm the panel and sink output.
+the compiled objects. With the pinned framework in `.work/UniXNU`, also run
+`python3 scripts/check-gop-display-layout.py` to check the generated internal
+display path, including the GPU fence before a direct flip. Only hardware
+can confirm the panel and sink output.
 
 For a hardware retest, boot without a cable, plug in each path, check both
 halves of a desktop, change a supported timing, then unplug and reconnect.

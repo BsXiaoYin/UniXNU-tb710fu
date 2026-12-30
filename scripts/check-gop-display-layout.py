@@ -116,7 +116,7 @@ def check_generated_display():
         'const bool directScanout=',
         '!directScanout && !native_legacy_prepare_scanout()',
         'if(directScanout) {',
-        'const int slot=directSlot(surface,memory);',
+        'const int slot=directSlot(surface,memory,!isScaled);',
         'if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr)) {transferred=true;return;}',
         'flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3],slot)',
     )
