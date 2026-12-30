@@ -25,13 +25,18 @@ workflows:
         script: |
           set -euo pipefail
           test -n "${GITHUB_TOKEN:-}"
+          git config --global --list | head -40 || true
           git config --global url."https://x-access-token:${GITHUB_TOKEN}@github.com/".insteadOf "https://github.com/"
           mkdir -p .work
-          git clone https://github.com/UniXNU/UniXNU.git .work/UniXNU
-          git -C .work/UniXNU checkout "$UNIXNU_COMMIT"
-          git clone --depth 1 https://github.com/UniXNU/Adreno740.git .work/Adreno740
+          rm -rf .work/UniXNU .work/Adreno740
+          git init -q .work/UniXNU
+          git -C .work/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C .work/UniXNU fetch --depth 1 origin "$UNIXNU_COMMIT"
+          git -C .work/UniXNU checkout -q FETCH_HEAD
+          git init -q .work/Adreno740
+          git -C .work/Adreno740 remote add origin https://github.com/UniXNU/Adreno740.git
           git -C .work/Adreno740 fetch --depth 1 origin "$ADRENO740_COMMIT"
-          git -C .work/Adreno740 checkout "$ADRENO740_COMMIT"
+          git -C .work/Adreno740 checkout -q FETCH_HEAD
           git -C .work/UniXNU submodule update --init --depth 1 -- kits/XnuPrelink kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/SoftwareAES drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal kits/ArmSmmu4K kits/AdrenoFirmware kits/AdrenoPM4
           revision=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["xnu_prelink"]["commit"])')
           git -C .work/UniXNU/kits/XnuPrelink fetch --unshallow origin main
