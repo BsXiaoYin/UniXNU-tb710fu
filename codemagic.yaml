@@ -15,10 +15,13 @@ workflows:
       - name: Host tools and toolchain check
         script: |
           set -euo pipefail
-          brew install llvm lld mtools dtc unifdef || true
+          brew install llvm lld mtools dtc unifdef ninja cmake bison || true
+          brew install blacktop/tap/ipsw || true
+          echo "PATH=/opt/homebrew/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH" >> "$CM_ENV"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
+          command -v ninja cmake dtc mtools unifdef ipsw || true
           df -h .
 
       - name: Checkout pinned UniXNU and Adreno740
