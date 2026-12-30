@@ -6,7 +6,7 @@ workflows:
     environment:
       xcode: 26.6
       groups:
-        - github
+        - test
       vars:
         DEVELOPER_DIR: /Applications/Xcode-26.6.app/Contents/Developer
         UNIXNU_COMMIT: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
