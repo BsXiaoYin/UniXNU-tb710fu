@@ -24,6 +24,24 @@ workflows:
           command -v ninja cmake dtc mtools unifdef ipsw || true
           df -h .
 
+      - name: Sanitize GITHUB_TOKEN and diagnose
+        script: |
+          set -euo pipefail
+          CLEAN=$(printf '%s' "${GITHUB_TOKEN:-}" | tr -d '[:space:]')
+          echo "GITHUB_TOKEN=$CLEAN" >> "$CM_ENV"
+          echo "token length=${#CLEAN} prefix=${CLEAN:0:4}"
+          python3 - "$CLEAN" <<'PY'
+          import sys, urllib.request
+          t = sys.argv[1]
+          for url in ('https://api.github.com/user', 'https://api.github.com/repos/apple-oss-distributions/xnu'):
+              req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + t, 'User-Agent': 'diag'})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      print(url, r.status)
+              except Exception as e:
+                  print(url, 'ERR', e)
+          PY
+
       - name: Checkout pinned UniXNU and Adreno740
         script: |
           set -euo pipefail
