@@ -826,6 +826,28 @@ void touch_tlmm_isr(void *)
     }
 }
 
+// A dark panel must not poll faster just because the touch IRQ is noisy.
+// Watch only display/configuration edges. Capture before processing the
+// frame, then recheck after enqueue to cover a relight during pen teardown.
+uint32_t gDarkTouchEvent = 0;
+
+static bool touch_dark_gesture_valid(uint32_t ticket)
+{
+    return __atomic_load_n(&gDtwEnabled, __ATOMIC_ACQUIRE) &&
+           tb710fu_cover_is_closed() != 1 && tb710fu_backlight_is_off() &&
+           __atomic_load_n(&gDarkTouchEvent, __ATOMIC_ACQUIRE) == ticket;
+}
+
+void touch_wait_dark(unsigned timeoutMs, uint32_t ticket)
+{
+    if (assert_wait_timeout(event_t(&gDarkTouchEvent), THREAD_UNINT, timeoutMs,
+                            NSEC_PER_MSEC) != THREAD_WAITING) return;
+    if (__atomic_load_n(&gDarkTouchEvent, __ATOMIC_ACQUIRE) != ticket || !tb710fu_backlight_is_off())
+        clear_wait(current_thread(), THREAD_AWAKENED);
+    else
+        (void)thread_block(THREAD_CONTINUE_NULL);
+}
+
 void touch_wait_next_frame(unsigned timeoutMs, uint32_t seenGen)
 {
     if (__atomic_load_n(&gTouchIrqAttached, __ATOMIC_ACQUIRE) != 1u ||
@@ -3385,13 +3407,16 @@ void touch_loop(void)
     tb710fu_nvt_resume resume{};
     bool hadFingers = false;
     uint64_t penLastNs = 0, penDetectNs = 0;
-    auto pollSleep = [&](unsigned ms, const uint32_t *wakeGen = nullptr) {
+    uint32_t darkTicket = 0;
+    bool displayOff = false;
+    auto pollSleep = [&](unsigned ms, const uint32_t *wakeGen = nullptr, bool justBlanked = false) {
         const uint64_t activeNs = gPenActive && !gPenReleasePending ? penLastNs : 0;
         if (activeNs || penCmd.pending)
             ms = tb710fu_nvt_pen_wait_ms(&penCmd, activeNs, now_ns(), ms);
         if (penDetectNs) ms = tb710fu_nvt_pen_acquire_ms(penDetectNs, now_ns(), ms);
         if (!ms) return;
         if (wakeGen) touch_wait_next_frame(ms, *wakeGen);
+        else if (displayOff || justBlanked) touch_wait_dark(ms, darkTicket);
         else IOSleep(ms);
     };
     tb_touch::PenPalmGuard palm = {};
@@ -3455,12 +3480,17 @@ void touch_loop(void)
                     diag.reset_state[0], diag.reset_state[1]);
         return ok;
     };
-    bool displayOff = false;
     while (!gStop) {
         service_pen_pairing();
         if (gTrackpadButtons.release) gTrackpadButtons.flush(trackpad_release);
         if (gAbsolute.pending) gAbsolute.release(gAbsolute.wait, pointer_submit);
         touch_apply_config();
+        const uint32_t panelTicket = __atomic_load_n(&gDarkTouchEvent, __ATOMIC_ACQUIRE);
+        if (panelTicket != darkTicket) {
+            // Even a fast off/on/off or disable/enable invalidates tap one.
+            dtwDown = dtwHaveFirst = false;
+            darkTicket = panelTicket;
+        }
         if (penDetectNs && !tb710fu_pen_get()) penDetectNs = 0;
         if (gPenReleasePending || (gPenActive && !tb710fu_pen_get())) {
             gPenMotion.pressed_ns = 0;
@@ -3488,8 +3518,7 @@ void touch_loop(void)
                 touch_cancel_all();
             }
             lastContact = 0;
-            if (!__atomic_load_n(&gDtwEnabled, __ATOMIC_RELAXED) ||
-                tb710fu_cover_is_closed() == 1) {
+            if (!touch_dark_gesture_valid(darkTicket)) {
                 dtwDown = false;
                 dtwHaveFirst = false;
                 pollSleep(gPenReleasePending ? 20 : 500);
@@ -3502,6 +3531,11 @@ void touch_loop(void)
                 dtwDown = false;
                 dtwHaveFirst = false;
                 pollSleep(40);
+                continue;
+            }
+            // A cover or policy edge during the SPI read revokes this sample.
+            if (!touch_dark_gesture_valid(darkTicket)) {
+                dtwDown = dtwHaveFirst = false;
                 continue;
             }
             // A DPR notification is neither a coordinate nor a lift. The
@@ -3545,14 +3579,17 @@ void touch_loop(void)
                         }
                         if (secondMatch) {
                             dtwHaveFirst = false;
+                            if (!touch_dark_gesture_valid(darkTicket)) continue;
                             gAbsolute.wait = true;
-                            const uint32_t wakes = __atomic_add_fetch(&gDtwWakes, 1u, __ATOMIC_RELAXED);
-                            (void)tb710fu_backlight_power(true);
+                            if (tb710fu_backlight_power(true)) {
+                                const uint32_t wakes = __atomic_add_fetch(&gDtwWakes, 1u, __ATOMIC_RELAXED);
+                                TB710FU_LOG("touch: double-tap wake at (%u,%u) wakes=%u\n",
+                                            (unsigned)dtwDownX, (unsigned)dtwDownY, wakes);
+                            }
+                            // Still let the system recover if a physical LED write failed.
                             if (IOPMrootDomain *root = ::IOService::getPMRootDomain()) {
                                 root->requestUserActive(gKeysDevice, "DoubleTap");
                             }
-                            TB710FU_LOG("touch: double-tap wake at (%u,%u) wakes=%u\n",
-                                        (unsigned)dtwDownX, (unsigned)dtwDownY, wakes);
                         } else {
                             dtwHaveFirst = true;
                             dtwFirstUpNs = tNow;
@@ -3710,7 +3747,7 @@ void touch_loop(void)
             penLastNs = 0;
             palm = {};
             __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
-            pollSleep(gPenReleasePending ? 20 : 100);
+            pollSleep(gPenReleasePending ? 20 : 100, nullptr, true);
             continue;
         }
         if (!gPenReleasePending && tb710fu_pen_get()) {
@@ -3825,11 +3862,11 @@ void touch_loop(void)
             lastContact = now;
             waitMs = gPenActive || palm.pendingHandoff ? 2u : 5u;
         } else {
-            // Use IRQ arrival to shorten the wait, not as proof future IRQs
-            // will arrive. Bound the lit fallback after controller reset.
+            // This frame still waits on the touch IRQ. A relight wakes only
+            // the dark wait, so keep the lit bound even if SPI raced a blank.
             const bool ticking = gBuf && opd2515_touch::gestureNeedsTick(gBuf->gesture);
             const bool warm = lastContact && now - lastContact < warmPollTicks;
-            waitMs = ticking || warm ? 8u : (tb710fu_backlight_is_off() ? 250u : 16u);
+            waitMs = ticking || warm ? 8u : 16u;
         }
         if (penDetectNs && now_ns() - penDetectNs >= 16000000ull) penDetectNs = 0;
         pollSleep(waitMs, &irqGenBefore);
@@ -4553,6 +4590,7 @@ void keys_loop(void)
                 const int32_t prevClosed = __atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED);
                 if (prevClosed != rawClosed) {
                     __atomic_store_n(&gCoverClosed, rawClosed, __ATOMIC_RELEASE);
+                    if (tb710fu_backlight_is_off()) tb710fu_touch_panel_changed();
                     if (prevClosed >= 0) {
                         if (rawClosed) {
                             pwrSleepDeadlineNs = 0u;
@@ -5367,9 +5405,17 @@ extern "C" int tb710fu_double_tap_wake_get(void)
     return __atomic_load_n(&gDtwEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 
+extern "C" void tb710fu_touch_panel_changed(void)
+{
+    __atomic_fetch_add(&gDarkTouchEvent, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(event_t(&gDarkTouchEvent));
+}
+
 extern "C" void tb710fu_double_tap_wake_set(int enabled)
 {
-    __atomic_store_n(&gDtwEnabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+    const int32_t value = enabled ? 1 : 0;
+    if (__atomic_exchange_n(&gDtwEnabled, value, __ATOMIC_ACQ_REL) != value &&
+        tb710fu_backlight_is_off()) tb710fu_touch_panel_changed();
 }
 
 extern "C" int tb710fu_no_sleep_get(void)

@@ -57,6 +57,7 @@ constexpr uint32_t kEvRpcLink = 1u << 0;
 constexpr uint32_t kEvRpcRx   = 1u << 1;
 constexpr uint32_t kEvQrtrRx  = 1u << 0;
 constexpr uint32_t kEvQrtrUp  = 1u << 1;
+constexpr uint32_t kEvPanel   = 1u << 2;
 
 constexpr char kPackFallbackPath[] = "/private/var/firmware/qcom/sm8650/xiaoxin/gt/sensors.pack";
 
@@ -205,7 +206,8 @@ static uint32_t waitVar(volatile uint32_t *var, uint32_t ms)
 {
     uint32_t bits = __atomic_exchange_n(var, 0u, __ATOMIC_ACQ_REL);
     if (bits) return bits;
-    assert_wait_timeout((event_t)var, THREAD_UNINT, ms, kMillisecondScale);
+    if (assert_wait_timeout((event_t)var, THREAD_UNINT, ms, kMillisecondScale) != THREAD_WAITING)
+        return __atomic_exchange_n(var, 0u, __ATOMIC_ACQ_REL);
     bits = __atomic_exchange_n(var, 0u, __ATOMIC_ACQ_REL);
     if (bits) {
         clear_wait(current_thread(), THREAD_AWAKENED);
@@ -982,6 +984,11 @@ static void sscWorker(void *, wait_result_t)
 }
 
 } // namespace
+
+extern "C" void tb710fu_sensors_panel_changed(void)
+{
+    wakeVar(&gSens.qrtrEvents, kEvPanel);
+}
 
 extern "C" void tb710fu_sensors_start(void)
 {
