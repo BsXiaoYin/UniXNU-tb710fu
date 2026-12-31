@@ -338,6 +338,12 @@ int tb_bt_geni_write(TbBtGeni *geni, const uint8_t *bytes, uint32_t len)
     settle(geni);
     if (rc || (status & (TB_M_CMD_FAILURE | TB_M_CMD_ABORT))) {
         note(geni, "tx-fail", status, len);
+        note(geni, "tx-hdr",
+             (uint32_t)bytes[0] | ((len > 1u ? (uint32_t)bytes[1] : 0u) << 8) |
+             ((len > 2u ? (uint32_t)bytes[2] : 0u) << 16) | ((len > 3u ? (uint32_t)bytes[3] : 0u) << 24), len);
+        note(geni, "tx-cts", (rd(geni, TB_GENI_IOS) & TB_IO2_DATA_IN) == 0u ? 1u : 0u, rd(geni, TB_GENI_IOS));
+        note(geni, "tx-fifo", rd(geni, TB_GENI_TX_FIFO_STATUS), rd(geni, TB_GENI_STATUS));
+        note(geni, "tx-irq", rd(geni, TB_GENI_M_IRQ_STATUS), rd(geni, TB_GENI_S_IRQ_STATUS));
         cancel_m(geni);
         fail(geni, rc ? rc : TB_BT_GENI_ERROR);
         return rc ? rc : TB_BT_GENI_ERROR;
