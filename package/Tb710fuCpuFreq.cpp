@@ -43,10 +43,12 @@ extern int tb710fu_a750_temp_deci_c(void);
 
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void);
 extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t);
+extern "C" void tb710fu_governor_policy_changed(void);
 
 namespace {
 int gPowerMode = TbPower::Balanced;
 uint64_t gInteractionStart = 0;
+uint64_t gPolicyChanged = 0;
 struct sysctl_oid gPowerModeOid;
 // PM changes this under gLock. Odd means parked. An even value identifies
 // one awake interval, so a sample spanning a complete suspend is stale too.
@@ -62,7 +64,8 @@ int powerModeControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req
     const int err = sysctl_handle_int(oid, &mode, 0, req);
     if (err || !req->newptr) return err;
     if (!TbPower::valid(mode)) return EINVAL;
-    __atomic_store_n(&gPowerMode, mode, __ATOMIC_RELAXED);
+    if (__atomic_exchange_n(&gPowerMode, mode, __ATOMIC_RELEASE) != mode)
+        tb710fu_governor_policy_changed();
     return 0;
 }
 
@@ -858,7 +861,7 @@ bool lockAwakeSample(uint32_t cycle) {
     return false;
 }
 
-bool perfctlRaise(unsigned d, unsigned want) {
+bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode) {
     // Avoid lock traffic on the common no-change path. A cap or a new
     // governor vote can land between this check and the try-lock.
     const unsigned limit = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
@@ -870,6 +873,8 @@ bool perfctlRaise(unsigned d, unsigned want) {
     const unsigned cap = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
     if (want > cap) want = cap;
     const bool raise = cycle == sleepCycle() &&
+                       sampledMode == static_cast<uint32_t>(tb710fu_power_mode()) &&
+                       sampledMode == __atomic_load_n(&gPerfModeCached, __ATOMIC_ACQUIRE) &&
                        !__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED) &&
                        want < gLevels[d].count &&
                        want > __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_RELAXED);
@@ -964,7 +969,8 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
     const uint64_t wiEnd = __atomic_load_n(&gWiActiveEnd, __ATOMIC_RELAXED);
     const bool wiActive = (wiEnd != 0u && timestamp < wiEnd);
     const uint32_t busyPm = __atomic_load_n(&gCurBusyPm[d], __ATOMIC_RELAXED);
-    const bool perfMode = __atomic_load_n(&gPerfModeCached, __ATOMIC_RELAXED) == TbPower::Performance;
+    const uint32_t sampledMode = __atomic_load_n(&gPerfModeCached, __ATOMIC_ACQUIRE);
+    const bool perfMode = sampledMode == TbPower::Performance;
     const bool touchAct = __atomic_load_n(&gTouchActiveCached, __ATOMIC_RELAXED) != 0u;
     const bool active = touchAct || busyPm >= 350u ||
                         (perfMode && __atomic_load_n(&gFramingCached, __ATOMIC_RELAXED) != 0u);
@@ -984,7 +990,7 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
         want = __atomic_load_n(&gPerfInLevel[d], __ATOMIC_RELAXED);
     }
 
-    (void)perfctlRaise(d, want);
+    (void)perfctlRaise(d, want, sampledMode);
 }
 
 void registerPerfControl() {
@@ -1160,33 +1166,37 @@ void governorThread(void *, wait_result_t) {
                 advertised = true;
             }
         }
+        // Sample inside a 144 Hz frame during interaction. When the panel is dark,
+        // step down to 250 ms (or 1000 ms in deep idle) so noisy background daemons
+        // cannot keep the governor waking at 60-125 Hz.
+        const bool darkPanel = tb710fu_backlight_is_off();
+        const auto &policy = TbPower::policies[tb710fu_power_mode()];
+        const unsigned waitMs = darkPanel
+                                    ? (deepIdle ? 1000u : 250u)
+                                    : (fastPoll ? 6u : policy.idleCpuMs);
+        tb710fu_governor_wait(waitMs, lastT);
+        const uint64_t t = mach_absolute_time();
+        const uint32_t cycle = sleepCycle();
+        const bool screenOff = tb710fu_backlight_is_off();
+        __atomic_store_n(&gScreenOffCached, screenOff ? 1u : 0u, __ATOMIC_RELAXED);
+        const uint64_t dt = t - lastT;
+        lastT = t;
+        if (!dt || (cycle & 1u)) continue;
+
+        // The pre-wait mode only chose a timeout. Sample the live mode
+        // after the timestamp so a later change also interrupts the next wait.
         const int requested = tb710fu_power_mode();
-        const auto &policy = TbPower::policies[requested];
+        const auto &framePolicy = TbPower::policies[requested];
         if (mode != requested) {
             mode = requested;
-            __atomic_store_n(&gPerfModeCached, static_cast<uint32_t>(mode), __ATOMIC_RELAXED);
-            nanoseconds_to_absolutetime(policy.interactionMs * 1000000ull, &interactionAbs);
+            nanoseconds_to_absolutetime(framePolicy.interactionMs * 1000000ull, &interactionAbs);
             highFpsEnd = frameEnd = 0;
             submitWindow.reset();
             for (unsigned d = 0; d < kDomains; ++d) {
                 if (ready[d]) setPerfLevelsForMode(d, mode);
             }
+            __atomic_store_n(&gPerfModeCached, static_cast<uint32_t>(mode), __ATOMIC_RELEASE);
         }
-        // Sample inside a 144 Hz frame during interaction. When the panel is dark,
-        // step down to 250 ms (or 1000 ms in deep idle) so noisy background daemons
-        // cannot keep the governor waking at 60-125 Hz.
-        const bool darkPanel = tb710fu_backlight_is_off();
-        const unsigned waitMs = darkPanel
-                                    ? (deepIdle ? 1000u : 250u)
-                                    : (fastPoll ? 6u : policy.idleCpuMs);
-        tb710fu_governor_wait(waitMs, lastT);
-        const bool screenOff = tb710fu_backlight_is_off();
-        const uint32_t cycle = sleepCycle();
-        __atomic_store_n(&gScreenOffCached, screenOff ? 1u : 0u, __ATOMIC_RELAXED);
-        const uint64_t t = mach_absolute_time();
-        const uint64_t dt = t - lastT;
-        lastT = t;
-        if (!dt || (cycle & 1u)) continue;
 
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(dt, &ns);
@@ -1226,7 +1236,6 @@ void governorThread(void *, wait_result_t) {
         const bool touchBoost = !screenOff && (lastTouch != 0 && t >= lastTouch && (t - lastTouch) < interactionAbs);
         const bool interacting = touchBoost || (mode == TbPower::Performance && t < highFpsEnd);
         const bool warming = startup.update(mode, !screenOff, touchBoost, ns);
-        const auto &framePolicy = policy;
         const uint64_t wiEndNow = __atomic_load_n(&gWiActiveEnd, __ATOMIC_ACQUIRE);
         const bool wiFraming = !screenOff && (wiEndNow != 0u && t < wiEndNow);
         const bool highFps = interacting || (warming && touchBoost);
@@ -1540,7 +1549,7 @@ void governorThread(void *, wait_result_t) {
 }  // namespace
 
 extern "C" int tb710fu_power_mode(void) {
-    return __atomic_load_n(&gPowerMode, __ATOMIC_RELAXED);
+    return __atomic_load_n(&gPowerMode, __ATOMIC_ACQUIRE);
 }
 
 extern "C" void tb710fu_cpu_sleep_prepare(void) {
@@ -1602,22 +1611,38 @@ extern "C" void tb710fu_cpu_sleep_resume(void) {
 
 // The touch and display workloops only signal the governor threads. Never
 // run clock, memory or GPU votes on those latency-sensitive paths.
+static void signalGovernor(uint64_t &stamp, uint64_t now) {
+    uint64_t old = __atomic_load_n(&stamp, __ATOMIC_RELAXED);
+    // Keep the newest edge when two publishers cross before a worker queues.
+    while (now > old) {
+        if (__atomic_compare_exchange_n(&stamp, &old, now, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            thread_wakeup(event_t(&gInteractionStart));
+            if (&stamp == &gPolicyChanged) thread_wakeup(event_t(&gPolicyChanged));
+            return;
+        }
+    }
+}
+
 extern "C" void tb710fu_interaction_started(uint64_t now) {
-    uint64_t old = __atomic_load_n(&gInteractionStart, __ATOMIC_RELAXED);
-    if (now > old && __atomic_compare_exchange_n(&gInteractionStart, &old, now, false,
-                                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-        thread_wakeup(event_t(&gInteractionStart));
+    signalGovernor(gInteractionStart, now);
+}
+
+extern "C" void tb710fu_governor_policy_changed(void) {
+    signalGovernor(gPolicyChanged, mach_absolute_time());
 }
 
 extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample) {
-    // Active sampling already runs within a frame. Only idle waits are interruptible
-    // by a new interaction. Recheck after enqueue to cover wake-before-sleep.
-    if (ms <= 6u) {
-        IOSleep(ms);
-        return;
-    }
-    if (assert_wait_timeout(event_t(&gInteractionStart), THREAD_UNINT, ms, NSEC_PER_MSEC) == THREAD_WAITING) {
-        if (__atomic_load_n(&gInteractionStart, __ATOMIC_ACQUIRE) > lastSample)
+    // A mode change wakes CPU and GPU even during the 6 ms active tick.
+    // Keep ordinary interaction hints limited to the idle channel.
+    const bool idle = ms > 6u;
+    const event_t event = event_t(idle ? &gInteractionStart : &gPolicyChanged);
+    if (assert_wait_timeout(event, THREAD_UNINT, ms, NSEC_PER_MSEC) == THREAD_WAITING) {
+        // A switch in the same counter tick as the last sample may follow
+        // the mode read. Recheck after enqueue before sleeping on that edge.
+        const uint64_t policy = __atomic_load_n(&gPolicyChanged, __ATOMIC_ACQUIRE);
+        if ((policy && policy >= lastSample) ||
+            (idle && __atomic_load_n(&gInteractionStart, __ATOMIC_ACQUIRE) > lastSample))
             clear_wait(current_thread(), THREAD_AWAKENED);
         else
             (void)thread_block(THREAD_CONTINUE_NULL);

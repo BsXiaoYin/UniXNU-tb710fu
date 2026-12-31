@@ -43,6 +43,10 @@ struct perfcontrol_cpu_counters {};
 """ + section("constexpr unsigned kDomains", "constexpr uint64_t kDomainBase") + section(
     "constexpr unsigned kDomainHwSlots", "// Runtime-populated"
 ) + section("constexpr uint32_t kRegPerfState", "constexpr uint32_t kXoKHz") + section(
+    "int gPowerMode =", "struct sysctl_oid gPowerModeOid"
+) + section(
+    'extern "C" int tb710fu_power_mode(void) {', 'extern "C" void tb710fu_cpu_sleep_prepare('
+) + section(
     "uint32_t gSleepCycle =", "struct sysctl_oid gSleepCpuOid"
 ) + section(
     "struct Window {", "struct LlccCpussState {"
@@ -134,15 +138,15 @@ int main() {
     setup(2);
     // A governor cap lands just before the scheduler acquires the lock.
     beforeTry = [] { assert(commitDomainVote(3, 1, 3, 3, false, 0, cur, down)); };
-    perfctlRaise(3, 7);
+    perfctlRaise(3, 7, TbPower::Balanced);
     checkVote(3, 3);
     assert(gPerfFastUps[3] == 1 && writes == 6);
     // A competing boost during the first of three EPSS writes must never
     // split a vote. A different domain can still raise its own request.
     insideWrite = [] {
         assert(!irqEnabled && gCurLevelIdx[3] == 3);
-        perfctlRaise(3, 8);
-        perfctlRaise(2, 7);
+        perfctlRaise(3, 8, TbPower::Balanced);
+        perfctlRaise(2, 7, TbPower::Balanced);
     };
     assert(commitDomainVote(3, 5, 8, 3, false, 0, cur, down));
     checkVote(3, 5);
@@ -150,13 +154,13 @@ int main() {
     assert(writes == 10 && gPerfFastUps[3] == 1);
     // Already satisfied boosts stay off the lock.
     const unsigned before = attempts;
-    assert(!perfctlRaise(3, 5) && attempts == before);
+    assert(!perfctlRaise(3, 5, TbPower::Balanced) && attempts == before);
     // A second fast writer cannot interleave either.
     insideWrite = [] {
         assert(gCurLevelIdx[3] == 5 && gDomain[3].voted == gLevels[3].index[5]);
-        assert(!perfctlRaise(3, 8));
+        assert(!perfctlRaise(3, 8, TbPower::Balanced));
     };
-    perfctlRaise(3, 7);
+    perfctlRaise(3, 7, TbPower::Balanced);
     checkVote(3, 7);
     assert(writes == 13 && gPerfFastUps[3] == 2);
     assert(!commitDomainVote(3, 1, 8, 2, true, 0, cur, down));
@@ -172,7 +176,7 @@ int main() {
     assert(cur == 1 && gPeerRise[3] == 1);
     gPerfCapLevel[3] = 8;
     beforeTry = [] { gScreenOffCached = 1; };
-    perfctlRaise(3, 8);
+    perfctlRaise(3, 8, TbPower::Balanced);
     checkVote(3, 5);
     gScreenOffCached = 0;
     // No perfcontrol registration or allocation failure.
@@ -230,6 +234,110 @@ int main() {
 }
 """)
 
+    def test_live_mode_across_wait_registration_and_dispatch(self):
+        self.run_cpp(r"""
+#include <cerrno>
+using event_t = void *;
+enum { THREAD_WAITING, THREAD_UNINT, NSEC_PER_MSEC, THREAD_AWAKENED, THREAD_CONTINUE_NULL };
+struct sysctl_oid {};
+struct sysctl_req { const void *newptr; int old = -1; int error = 0; };
+int sysctl_handle_int(sysctl_oid *, int *mode, int, sysctl_req *r) {
+    r->old = *mode;
+    if (r->newptr) *mode = *static_cast<const int *>(r->newptr);
+    return r->error;
+}
+constexpr uint64_t ms = 1000000ull;
+uint64_t stamp = ms;
+unsigned idleWakes, activeWakes, blocks, clears, timeout;
+bool dark = true;
+void (*duringEnqueue)();
+uint64_t mach_absolute_time() { return stamp; }
+bool tb710fu_backlight_is_off() { return dark; }
+void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
+void thread_wakeup(event_t e) {
+    if (e == &gInteractionStart) ++idleWakes;
+    else { assert(e == &gPolicyChanged); ++activeWakes; }
+}
+int current_thread() { return 1; }
+void thread_block(int) { ++blocks; stamp += timeout * ms; }
+void clear_wait(int, int) { ++clears; }
+int assert_wait_timeout(event_t e, int, unsigned n, int) {
+    assert(e == (n > 6 ? &gInteractionStart : &gPolicyChanged));
+    timeout = n;
+    if (duringEnqueue) { auto f = duringEnqueue; duringEnqueue = nullptr; f(); }
+    return THREAD_WAITING;
+}
+""" + section("static void signalGovernor(", "void detectCpuDomains()") + section(
+    "int powerModeControl(", "void registerPowerMode()"
+) + r"""
+int switchTo(int mode, int error = 0) {
+    sysctl_req req{&mode, -1, error};
+    return powerModeControl(nullptr, nullptr, 0, &req);
+}
+struct Governor {
+    bool ready[kDomains] = {false, false, true, false};
+    bool deepIdle = true, fastPoll = false;
+    uint32_t gDarkLongWaits = 0, gDarkShortWaits = 0;
+    int mode = -1;
+    uint64_t lastT = stamp, highFpsEnd = 1, frameEnd = 1, interactionAbs = 0;
+    TbPower::SubmitWindow submitWindow{};
+    void sample() {
+        do {
+""" + section("        const bool darkPanel =", "        uint64_t ns = 0;") + r"""
+        } while (false);
+    }
+};
+int main() {
+    using namespace TbPower;
+    setup(2);
+    Governor cpu;
+    sysctl_req read{};
+    assert(!powerModeControl(nullptr, nullptr, 0, &read) && read.old == Balanced);
+    assert(switchTo(3) == EINVAL && switchTo(Saver, EIO) == EIO);
+    assert(!switchTo(Balanced) && !idleWakes && !activeWakes);
+    // Switch during a one-second dark wait. The same tick must use the
+    // new policy, including the live domain's frequency table.
+    duringEnqueue = [] { stamp += ms; assert(!switchTo(Saver)); };
+    cpu.sample();
+    assert(timeout == 1000 && !blocks && clears == 1);
+    assert(cpu.mode == Saver && cpu.interactionAbs == policies[Saver].interactionMs * ms);
+    assert(!cpu.frameEnd && !cpu.highFpsEnd && gPerfInLevel[2] == 3);
+    assert(idleWakes == 1 && activeWakes == 1 && !gInteractionStart);
+    // A second worker registering after the wake observes the same edge.
+    tb710fu_governor_wait(32, stamp - ms);
+    assert(clears == 2 && !blocks);
+    dark = false;
+    cpu.fastPoll = true;
+    duringEnqueue = [] { stamp += ms; assert(!switchTo(Performance)); };
+    cpu.sample();
+    assert(cpu.mode == Performance && gPerfInLevel[2] == 6);
+    assert(timeout == 6 && clears == 3 && activeWakes == 2 && !gInteractionStart);
+    // A fast vote based on the old Performance table loses to a mode change.
+    gTouchActiveCached = 1;
+    beforeTry = [] { stamp += ms; assert(!switchTo(Balanced)); };
+    perfcontrol_thread_data task{PERFCONTROL_CLASS_USER_INITIATED};
+    perfctlCsw(CONTEXT_SWITCH, 5, stamp, 0, nullptr, &task, nullptr, nullptr);
+    assert(!beforeTry && !writes);
+    cpu.fastPoll = false;
+    cpu.sample();
+    assert(cpu.mode == Balanced && gPerfInLevel[2] == 4 && clears == 4);
+    perfctlCsw(CONTEXT_SWITCH, 5, stamp, 0, nullptr, &task, nullptr, nullptr);
+    checkVote(2, 4);
+    // A same-clock-tick change cannot disappear. Ordinary touch events
+    // still interrupt idle waits only, and delayed hints cannot rewind time.
+    tb710fu_governor_wait(24, stamp);
+    assert(clears == 5);
+    stamp += 2 * ms;
+    tb710fu_interaction_started(stamp);
+    tb710fu_interaction_started(stamp - ms);
+    assert(gInteractionStart == stamp && activeWakes == 3 && idleWakes == 4);
+    tb710fu_governor_wait(24, stamp - ms);
+    assert(clears == 6 && !blocks);
+    tb710fu_governor_wait(6, stamp - ms);
+    assert(blocks == 1);
+}
+""")
+
     def test_sleep_drains_raises_and_invalidates_old_samples(self):
         self.run_cpp(r"""
 Window gL3{};
@@ -258,15 +366,15 @@ int main() {
     gL3.va = 1;
     gL3.voted = 4;
     gL3Levels.count = 6;
-    assert(perfctlRaise(3, 6));
-    assert(perfctlRaise(2, 7));
+    assert(perfctlRaise(3, 6, TbPower::Balanced));
+    assert(perfctlRaise(2, 7, TbPower::Balanced));
     const uint32_t old = sleepCycle();
     assert(lockAwakeSample(old));
     IOLockUnlock(gLock);
     // Attempt a boost on another, not-yet-parked domain during the first
     // PM write. Duplicate notifications must not overwrite the saved votes.
     insideWrite = [] {
-        assert(governor.held && !irqEnabled && !perfctlRaise(3, 8));
+        assert(governor.held && !irqEnabled && !perfctlRaise(3, 8, TbPower::Balanced));
     };
     tb710fu_cpu_sleep_prepare();
     assert(!insideWrite && gL3.voted == 0 && gDdr.curLevel == 0);
@@ -275,18 +383,18 @@ int main() {
     tb710fu_cpu_sleep_prepare();
     assert(writes == count && sleepCycle() == parked);
     assert(!lockAwakeSample(old) && !lockAwakeSample(parked) && !governor.held);
-    assert(!perfctlRaise(3, 8) && !gPerfCapLevel[2] && !gPerfCapLevel[3]);
+    assert(!perfctlRaise(3, 8, TbPower::Balanced) && !gPerfCapLevel[2] && !gPerfCapLevel[3]);
     checkVote(3, 0);
     checkVote(2, 0);
     tb710fu_cpu_sleep_resume();
     tb710fu_cpu_sleep_resume();
     assert(resumes == 1 && gL3.voted == 4 && gDdr.curLevel == 5);
     assert(!lockAwakeSample(old) && !lockAwakeSample(parked));
-    assert(!perfctlRaise(3, 8)); // no new cap yet
+    assert(!perfctlRaise(3, 8, TbPower::Balanced)); // no new cap yet
     assert(lockAwakeSample(sleepCycle()));
     assert(commitDomainVote(3, 1, 4, 3, false, 0, cur, down));
     IOLockUnlock(gLock);
-    assert(perfctlRaise(3, 8));
+    assert(perfctlRaise(3, 8, TbPower::Balanced));
     checkVote(3, 4);
     // A scheduler request stalled before acquiring its lock cannot cross
     // a complete sleep/resume cycle even after a new cap was installed.
@@ -298,9 +406,9 @@ int main() {
         IOLockUnlock(gLock);
     };
     assert(commitDomainVote(3, 1, 8, 1, false, 0, cur, down));
-    assert(!perfctlRaise(3, 8) && !beforeTry);
+    assert(!perfctlRaise(3, 8, TbPower::Balanced) && !beforeTry);
     checkVote(3, 2);
-    assert(perfctlRaise(3, 8));
+    assert(perfctlRaise(3, 8, TbPower::Balanced));
     checkVote(3, 8);
 }
 """)

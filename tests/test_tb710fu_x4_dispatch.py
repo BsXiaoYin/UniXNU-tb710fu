@@ -33,6 +33,7 @@ int main() {
         l.khz[i] = 480000 + i * 100000;
     }
     int mode = TbPower::Performance;
+    gPowerMode = mode;
     gPerfModeCached = static_cast<uint32_t>(mode);
     gPerfVoteLock[d] = &locks[d];
     gPerfDomainReady[d] = 1;
@@ -80,6 +81,7 @@ int main() {
     dispatch(user, 7);
     // Balanced mode keeps passive framing at idle knee and uses low-voltage tiers.
     mode = TbPower::Balanced;
+    gPowerMode = mode;
     gPerfModeCached = static_cast<uint32_t>(mode);
     setPerfLevelsForMode(d, mode);
     gFramingCached = 1;
