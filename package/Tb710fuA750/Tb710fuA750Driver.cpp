@@ -369,6 +369,7 @@ uint32_t gDcvsState = 0, gDcvsPeakMHz = 0, gDcvsBusy = 0, gDcvsEwmaBusy = 0;
 volatile uint32_t gDcvsActiveRender = 0;
 uint32_t gGpuActiveOpps = 13u, gGpuSpeedBin = 0xffu;
 uint64_t gDcvsDisplayWaitMach = 0;
+uint32_t gDcvsIdleArmed = 0;
 int gDcvsTempDeciC = 0;
 TbPower::CpuPeerThermal gDcvsPeerThermal = {};
 TbPower::GpuSample gDcvsSample = {};
@@ -1872,8 +1873,13 @@ void dcvsWorker(void *, wait_result_t)
     __atomic_store_n(&gDcvsPeakMHz, kTbGpuMHz[level], __ATOMIC_RELAXED);
 
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
+    bool watching = false;
     for (;;) {
         tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
+        if (watching) {
+            __atomic_store_n(&gDcvsIdleArmed, 0u, __ATOMIC_RELEASE);
+            watching = false;
+        }
         if (__atomic_load_n(&gGpuSleeping, __ATOMIC_ACQUIRE) != 0u) {
             if (level > 1u && hfiHealthy() && sendDcvsVote(1u)) {
                 level = 1u;
@@ -1929,19 +1935,6 @@ void dcvsWorker(void *, wait_result_t)
             printf("TB710FU A750: hfi_ctrl feat=%u en=0 rc=%u hdr=%08x err=%08x\n", feat, r, hdr, err);
             if (pendCtrl == 2u && r == AdrenoHfiSuccess && !err) gDcvsBcl = 3u;
         }
-        uint32_t curSub = 0, curRet = 0;
-        if (native_adreno_fences(&curSub, &curRet) && curSub != prevSub) {
-            const uint32_t subDelta = curSub - prevSub;
-            prevSub = curSub;
-            uint64_t gapNs = 0;
-            if (lastFenceTime && now > lastFenceTime)
-                absolutetime_to_nanoseconds(now - lastFenceTime, &gapNs);
-            const bool consecutiveFrame = gapNs && gapNs <= 20000000ull;
-            lastFenceTime = now;
-            // At 120/144 Hz a short sampling window can see just one submit per
-            // tick. Count consecutive frames too, without boosting an isolated job.
-            if (subDelta >= 2u || consecutiveFrame) highRateTime = now;
-        }
         uint64_t fenceAgeNs = 1000000000ull;
         if (lastFenceTime && now >= lastFenceTime) {
             absolutetime_to_nanoseconds(now - lastFenceTime, &fenceAgeNs);
@@ -1966,8 +1959,8 @@ void dcvsWorker(void *, wait_result_t)
         if (lastDispWait && now >= lastDispWait) {
             absolutetime_to_nanoseconds(now - lastDispWait, &displayWaitAgeNs);
         }
-        const bool dispBoost = screenOn && (displayWaitAgeNs <= timing.displayWaitNs ||
-                                             highRateAgeNs <= timing.highRateNs);
+        bool dispBoost = screenOn && (displayWaitAgeNs <= timing.displayWaitNs ||
+                                      highRateAgeNs <= timing.highRateNs);
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         // 4-sample (~24 ms, ~2-frame) EWMA prevents 6 ms single-tick aliasing from
@@ -1976,6 +1969,31 @@ void dcvsWorker(void *, wait_result_t)
         ewmaPct = ok ? ((ewmaPct * 3u + pct + 2u) / 4u) : 0u;
         highTicks = (ok && pct >= 90u) ? (highTicks < 8u ? highTicks + 1u : 8u) : 0u;
         const unsigned effPct = (highTicks >= 2u) ? pct : ewmaPct;
+
+        // Arm before the nonblocking fence snapshot. An accepted job either
+        // shows up in this sample or signals the wait using a newer timestamp.
+        const uint32_t forced = __atomic_load_n(&gDcvsForceLevel, __ATOMIC_RELAXED);
+        const bool overrideLevel = forced >= 1u && forced <= kTop;
+        const bool arm = screenOn && !cooling && !overrideLevel && !touchBoost && !dispBoost &&
+                         level <= timing.idleFloor && effPct < 3u && fenceAgeNs >= timing.idlePollNs;
+        if (arm) __atomic_store_n(&gDcvsIdleArmed, 1u, __ATOMIC_RELEASE);
+        uint32_t curSub = 0, curRet = 0;
+        const bool known = native_adreno_fences(&curSub, &curRet);
+        // A busy submit lock or an unretired fence cannot qualify as idle.
+        watching = arm && known && curSub == curRet && curSub == prevSub;
+        if (arm && !watching) __atomic_store_n(&gDcvsIdleArmed, 0u, __ATOMIC_RELEASE);
+        if (known && curSub != prevSub) {
+            // At 120/144 Hz a short sampling window can see just one submit per
+            // tick. Count consecutive frames too, without boosting an isolated job.
+            const bool consecutiveFrame = fenceAgeNs && fenceAgeNs <= 20000000ull;
+            if (screenOn && (curSub - prevSub >= 2u || consecutiveFrame)) {
+                highRateTime = now;
+                dispBoost = true;
+            }
+            prevSub = curSub;
+            lastFenceTime = now;
+            fenceAgeNs = 0;
+        }
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
         __atomic_store_n(&gDcvsEwmaBusy, ewmaPct, __ATOMIC_RELAXED);
         // Only genuine heavy 3D rendering suppresses secondary-core PSCI C4;
@@ -1993,11 +2011,11 @@ void dcvsWorker(void *, wait_result_t)
                                      : ((touchBoost || (mode == TbPower::Performance && dispBoost))
                                             ? policy.gpuFloor
                                             : ((dispBoost && mode == TbPower::Balanced) ? 2u : timing.idleFloor));
-        idleSleepMs = (extended && (touchBoost || (mode == TbPower::Performance && dispBoost)) && !cooling)
-                          ? 6u
-                          : ((level <= timing.idleFloor && !cooling && !touchBoost && !dispBoost && effPct < 3u && fenceAgeNs >= timing.idlePollNs)
-                                 ? (!screenOn ? 1000u : (extended ? policy.idleGpuMs : 40u))
-                                 : (!screenOn ? 1000u : ((stockDvfs == 1u) ? 16u : 32u)));
+        if (!screenOn) idleSleepMs = 1000u;
+        else if (extended && (touchBoost || (mode == TbPower::Performance && dispBoost)) && !cooling)
+            idleSleepMs = 6u;
+        else if (watching) idleSleepMs = extended ? policy.idleGpuMs : 40u;
+        else idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
         // Dynamically glide into the 680-770 MHz sweet spot (lvl 8-10) during
         // active 3D gaming so GPU never drops to 578-629 MHz (>8 ms frame misses)
         // while staying below 903 MHz waste heat unless real GPU load >= 72%.
@@ -2053,8 +2071,7 @@ void dcvsWorker(void *, wait_result_t)
         // Apply the interaction floor even when the proportional ramp starts
         // at level 1. Thermal limits below always have the final vote.
         if (!cooling && target < uiFloor) target = uiFloor;
-        const uint32_t forced = __atomic_load_n(&gDcvsForceLevel, __ATOMIC_RELAXED);
-        if (forced >= 1u && forced <= kTop) {
+        if (overrideLevel) {
             target = forced;
             idleSleepMs = 16u;
         }
@@ -2065,6 +2082,7 @@ void dcvsWorker(void *, wait_result_t)
             downshiftNs = 0;
         }
     }
+    __atomic_store_n(&gDcvsIdleArmed, 0u, __ATOMIC_RELEASE);
     gDcvsSample.publish(0, 0, 0, 0, false);
     gDcvsPeerThermal.update(0, false, false, true);
     if (hfiHealthy() && level > 1u) (void)sendDcvsVote(1u);
@@ -2288,8 +2306,21 @@ extern "C" void tb710fu_a750_start(void)
     printf("TB710FU A750: GRAPHICS %s (AGXAccelerator live, chip=0x43051401 gmem=0x01000000/3MiB)\n", gRepGraphics);
 }
 
+// Called under the submit lock after the ring accepted the job. Signal only
+// the first submission of an idle wait. All HFI access stays on dcvsWorker.
+extern "C" void tb710fu_a750_job_submitted(void)
+{
+    if (!__atomic_load_n(&gDcvsIdleArmed, __ATOMIC_ACQUIRE) || tb710fu_backlight_is_off() ||
+        __atomic_load_n(&gGpuSleeping, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&gDcvsIdleArmed, 0u, __ATOMIC_ACQ_REL))
+        tb710fu_interaction_started(mach_absolute_time());
+}
+
 extern "C" void native_adreno_display_fence_wait(void)
 {
+    // This event reaches the CPU governor too. A dark fence is not UI input.
+    if (tb710fu_backlight_is_off() || __atomic_load_n(&gGpuSleeping, __ATOMIC_ACQUIRE)) return;
     const uint64_t now = mach_absolute_time();
     const uint64_t prev = __atomic_exchange_n(&gDcvsDisplayWaitMach, now, __ATOMIC_RELAXED);
     uint64_t gapNs = 0;
