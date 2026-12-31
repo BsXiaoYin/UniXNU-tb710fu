@@ -4078,6 +4078,7 @@ void touch_start(void)
 // Only the boot CPU runs in the wait. Use the bounded SPMI observer
 // already mapped for keys. No sleeping, logging or HID calls in this path.
 Tb710fuWakeFilter gWakeFilter;
+Tb710fuWakeCycle gWakeCycle; // Owned by the serialized root-domain notifier.
 uint32_t gKeyResume;
 uint32_t gWakeByPower;
 uint32_t gWakeByCover;
@@ -4146,7 +4147,7 @@ int checkStandbyPower(uint32_t intid)
 void restoreStandby()
 {
     if (tb710fu_lpm_exit_masked) tb710fu_lpm_exit_masked();
-    __atomic_add_fetch(&gStandbyRestored, 1u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&gStandbyRestored, 1u, __ATOMIC_RELEASE);
     // Consumed by the normal poller before it can submit another HID report.
     __atomic_store_n(&gKeyResume, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gTorchBoardRestored, true, __ATOMIC_RELEASE);
@@ -4197,9 +4198,12 @@ const armcpu_sleep_board gStandbyBoard = {
 IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *, vm_size_t)
 {
     auto *root = ::IOService::getPMRootDomain();
-    const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE);
-    const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
+    const auto restores = __atomic_load_n(&gStandbyRestored, __ATOMIC_ACQUIRE);
+    const bool restored = gWakeCycle.restored(restores);
+    const bool power = restored && __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE);
+    const bool cover = restored && __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
     if (message == kIOMessageSystemWillSleep) {
+        gWakeCycle.begin(restores);
         __atomic_add_fetch(&gStandbyWill, 1u, __ATOMIC_RELAXED);
         kbd_set_sleeping(true);
         torchPark(false);
@@ -4226,6 +4230,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
                     armcpu_sleep_stats.entries,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
     } else if (message == kIOMessageSystemWillNotSleep) {
+        gWakeCycle.finish();
         __atomic_store_n(&gSleepDrain.pending, 0u, __ATOMIC_RELEASE);
         __atomic_add_fetch(&gStandbyCancelled, 1u, __ATOMIC_RELAXED);
         kbd_set_sleeping(false);
@@ -4237,11 +4242,12 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_audio_sleep_resume) tb710fu_audio_sleep_resume();
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
-    } else if (message == kIOMessageSystemWillPowerOn && root) {
+    } else if (message == kIOMessageSystemWillPowerOn && restored && root) {
         const char *why = cover ? "TB710FU hall cover"
                                 : (power ? "TB710FU power key" : "TB710FU standby wake");
         root->claimSystemWakeEvent(root, 1u, why);
     } else if (message == kIOMessageSystemHasPoweredOn) {
+        gWakeCycle.finish();
         __atomic_add_fetch(&gStandbyPowered, 1u, __ATOMIC_RELAXED);
         kbd_set_sleeping(false);
         torchResume();
@@ -4252,6 +4258,12 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_audio_sleep_resume) tb710fu_audio_sleep_resume();
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
+        // A cancelled transition can send both power-on messages without
+        // ever entering ArmCpu. Its reason and elapsed ticks are stale.
+        if (!restored) {
+            __atomic_store_n(&gSleepDrain.pending, 0u, __ATOMIC_RELEASE);
+            return kIOReturnSuccess;
+        }
         sleepDrainEnd();
         const auto &st = armcpu_sleep_stats;
         uint64_t hz = 0;
