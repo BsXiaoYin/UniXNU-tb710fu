@@ -884,6 +884,17 @@ struct Tb710fuBtVscShim {
                     }
                     return 0;
                 }
+                if (opcode == 0x0428u || opcode == 0x043du || opcode == 0x0429u) {
+                    /* WCN7850 stops asserting UART CTS right after eSCO setup on this port
+                     * (GENI TX then times out until the chip is power cycled). Reject the
+                     * synchronous voice link so call audio stays on the built-in devices. */
+                    if (rxSpace() < 8 || rxFramer.pos) return 0;
+                    const uint8_t cs[] = {4, 15, 4, 0x0d, 1, uint8_t(opcode), uint8_t(opcode >> 8)};
+                    if (!enqueueRx(cs, 7)) return 0;
+                    printf("TB710FU BT shim: rejected SCO opcode=0x%04x (UART would stall)\n", opcode);
+                    txHave = txNeed = 0;
+                    return 2;
+                }
                 if (le.pending.wire && !le.retired && opcode != 0x0c03) return 0;
                 if ((le.retired || Tb710fuBtExtended::legacyCommand(opcode)) &&
                     (rxSpace() < 8 || rxFramer.pos)) return 0;
