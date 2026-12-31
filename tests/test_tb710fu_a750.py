@@ -30,6 +30,90 @@ def run(*parts):
 
 
 class A750WaitTests(unittest.TestCase):
+    def test_ring_completion_registration(self):
+        run(r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+using event_t = const volatile void *;
+enum { THREAD_WAITING = 1, THREAD_UNINT, THREAD_AWAKENED, THREAD_CONTINUE_NULL,
+       NSEC_PER_USEC, kGpuIrqSpi, TB_CP_RBBM_INT_0_STATUS, TB_CP_RBBM_INT_CLEAR_CMD };
+struct NativeAdrenoRingClock {
+    void *cookie;
+    uint64_t (*now_us)(void *);
+    int (*idle)(void *);
+};
+uint64_t mach_absolute_time() { return 0; }
+void absolutetime_to_nanoseconds(uint64_t, uint64_t *ns) { *ns = 0; }
+bool ml_get_interrupts_enabled() { return true; }
+bool ml_at_interrupt_context() { return false; }
+enum Scenario { Early, Refused, Nested, Unrelated, Blocked } scenario;
+int preempt, arms, wakes, clears, blocks, fallback;
+int get_preemption_level() { return preempt; }
+int current_thread() { return 1; }
+void IODelay(unsigned us) { assert(us == 100); ++fallback; }
+void thread_wakeup(event_t) { ++wakes; }
+void clear_wait(int, int) { ++clears; }
+int assert_wait_timeout(event_t, int, int, int);
+int thread_block(int);
+constexpr uint32_t done = 1u << 20, TB_CP_A750_GPU_IRQ_MASK = done | 2u;
+uint32_t status;
+struct ShengGmuIo { void *cookie; int barrier(void *) const { return 0; } } io;
+int cpRead32(void *, int, uint32_t *v) { *v = status; return 0; }
+int cpWrite32(void *, int, uint32_t v) { assert(v == status); return 0; }
+int armcpu_spi_mask(int, bool) { assert(false); return 1; }
+void native_adreno_gpu_interrupt(uint32_t st) { assert(st == status); }
+""", section("volatile uint32_t gGpuIrqReady", "// Diagnostic report strings"),
+            section("const NativeAdrenoRingClock kRingClock", "// ---- Stage 2:"),
+            section("void gpuInterruptHandler(void *cookie)", "static volatile uint32_t gGpuResetting"), r"""
+void irq(uint32_t bits) { status = bits; gpuInterruptHandler(&io); }
+int assert_wait_timeout(event_t e, int how, int duration, int scale) {
+    assert(e == &gGpuIdleEvent && how == THREAD_UNINT);
+    assert(duration == 1000 && scale == NSEC_PER_USEC);
+    ++arms;
+    if (scenario == Early) irq(done);            // IRQ before wait registration returns.
+    if (scenario == Refused) return 0;
+    if (scenario == Nested) {                    // Two registrations see the same IRQ.
+        scenario = Early;
+        kRingClock.idle(nullptr);
+        assert(uint32_t(gGpuIdleEvent) == 1);
+    }
+    if (scenario == Unrelated) irq(2);
+    return THREAD_WAITING;
+}
+int thread_block(int) {
+    ++blocks;
+    if (scenario == Blocked) irq(done);
+    return 0;
+}
+int main() {
+    kRingClock.idle(nullptr);
+    gGpuIrqReady = 1;
+    preempt = 1;
+    kRingClock.idle(nullptr);
+    assert(!arms && fallback == 2);
+    preempt = 0;
+    irq(done);
+    assert(!wakes && gGpuIdleEvent == (1ull << 32));
+    gGpuIdleEvent = uint64_t(UINT32_MAX) << 32;
+    scenario = Early;
+    kRingClock.idle(nullptr);
+    assert(gGpuIdleEvent == 0 && clears == 1 && wakes == 1 && !blocks);
+    scenario = Refused;
+    kRingClock.idle(nullptr);
+    assert(!blocks && !uint32_t(gGpuIdleEvent));
+    scenario = Nested;
+    kRingClock.idle(nullptr);
+    assert(clears == 3 && wakes == 2 && !blocks && !uint32_t(gGpuIdleEvent));
+    scenario = Unrelated;
+    kRingClock.idle(nullptr);
+    assert(blocks == 1 && wakes == 2);
+    scenario = Blocked;
+    kRingClock.idle(nullptr);
+    assert(blocks == 2 && wakes == 3 && !uint32_t(gGpuIdleEvent));
+}
+""")
+
     def test_hfi_and_oob_interrupt_snapshot(self):
         registers = (GPU / "ShengGmuSource.h").read_text(encoding="utf-8")
         run(r"""

@@ -383,9 +383,9 @@ struct GpuLlccSliceState {
 GpuLlccSliceState gLlccGfx{}, gLlccHtw{};
 
 volatile uint32_t gGpuIrqReady = 0;
-volatile uint32_t gGpuIdleEvent = 0;
-volatile uint32_t gGpuIdleWaiters = 0;
-volatile uint32_t gGpuIdleWakeGen = 0;
+// High word: completion generation. Low word: registered waiters. A single
+// RMW samples the generation and makes the waiter visible to the IRQ.
+volatile uint64_t gGpuIdleEvent = 0;
 
 // Diagnostic report strings (printed live and dumped on COM5 "gpu")
 char gRepFw[192] = "not-prepared";
@@ -516,16 +516,15 @@ const NativeAdrenoRingClock kRingClock{
     [](void *) -> int {
         if (__atomic_load_n(&gGpuIrqReady, __ATOMIC_ACQUIRE) &&
             ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
-            const uint32_t gen = __atomic_load_n(&gGpuIdleWakeGen, __ATOMIC_ACQUIRE);
-            __atomic_add_fetch(&gGpuIdleWaiters, 1u, __ATOMIC_ACQ_REL);
+            const uint64_t gen = __atomic_fetch_add(&gGpuIdleEvent, 1ull, __ATOMIC_ACQ_REL) >> 32;
             if (assert_wait_timeout(event_t(&gGpuIdleEvent), THREAD_UNINT, 1000, NSEC_PER_USEC) == THREAD_WAITING) {
-                if (__atomic_load_n(&gGpuIdleWakeGen, __ATOMIC_ACQUIRE) != gen) {
+                if ((__atomic_load_n(&gGpuIdleEvent, __ATOMIC_ACQUIRE) >> 32) != gen) {
                     clear_wait(current_thread(), THREAD_AWAKENED);
                 } else {
                     (void)thread_block(THREAD_CONTINUE_NULL);
                 }
             }
-            __atomic_sub_fetch(&gGpuIdleWaiters, 1u, __ATOMIC_ACQ_REL);
+            __atomic_fetch_sub(&gGpuIdleEvent, 1ull, __ATOMIC_RELEASE);
             return 0;
         }
         IODelay(100);
@@ -1747,10 +1746,8 @@ void gpuInterruptHandler(void *cookie)
     }
     native_adreno_gpu_interrupt(st);
     if (st & (1u << 20)) {
-        if (__atomic_load_n(&gGpuIdleWaiters, __ATOMIC_ACQUIRE)) {
-            __atomic_add_fetch(&gGpuIdleWakeGen, 1u, __ATOMIC_RELEASE);
-            thread_wakeup(event_t(&gGpuIdleEvent));
-        }
+        const uint64_t before = __atomic_fetch_add(&gGpuIdleEvent, 1ull << 32, __ATOMIC_ACQ_REL);
+        if (static_cast<uint32_t>(before)) thread_wakeup(event_t(&gGpuIdleEvent));
     }
 }
 
