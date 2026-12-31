@@ -206,7 +206,10 @@ static void delay(unsigned us) {
 }
 } // namespace Wire
 
+static void releaseTestMappings();
+
 static void initFakeRegions() {
+    releaseTestMappings();
     gRegions.clear();
     Wire::bus = {};
     gWcdWrites.clear();
@@ -263,7 +266,8 @@ OSObject::~OSObject() {}
 void OSObject::free() {}
 const OSMetaClass *OSObject::getMetaClass() const { return nullptr; }
 void OSObject::retain() const {}
-void OSObject::release() const {}
+// The host MMIO descriptors and maps have a single owner each.
+void OSObject::release() const { delete this; }
 
 void *IOMemoryMap::getVirtualAddress() {
     return static_cast<FakeMemMap *>(this)->va;
@@ -444,6 +448,21 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
 
 /* ---- Include the REAL production headers under test ---------------------- */
 #include "Tb710fuDp.h"
+
+// Production keeps these mappings for the lifetime of the controller. The
+// host replaces the backing register regions between scenarios instead.
+static void releaseTestMappings() {
+    auto &phy = DpPhy::gPhy;
+    unmapMmio(phy.qmp);
+    unmapMmio(phy.gccUsb);
+    unmapMmio(phy.gccPhy);
+    unmapMmio(phy.dispCc);
+    unmapMmio(DpScanout::gScanout.dpu);
+    unmapMmio(DpCtrl::gDp.dp);
+    unmapMmio(Wcd939x::gWcd.i2c);
+    phy.mapped = DpScanout::gScanout.mapped = false;
+    DpCtrl::gDp.mapped = Wcd939x::gWcd.mapped = false;
+}
 
 extern "C" bool tb710fu_cdc_usb3_supply(int) { return true; }
 extern "C" uint32_t tb710fu_qup1_vote_update(uint32_t, uint32_t) { return 0u; }
@@ -1749,6 +1768,7 @@ static void testP276Modes() {
         0x20, 0x35, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
     };
     auto &d = DpCtrl::gDp;
+    unmapMmio(d.dp);
     d = {};
     std::memcpy(d.edidRaw, edid, sizeof(edid));
     d.edidLen = sizeof(edid);
@@ -1930,6 +1950,7 @@ static void testP276Modes() {
 
 static void testTimingGuards() {
     auto &d = DpCtrl::gDp;
+    unmapMmio(d.dp);
     d = {}; d.isBranchConverter = true; d.sinkMaxTmdsKhz = 165000;
     makeTestEdid256(d.edidRaw); d.edidLen = 256;
     // Block 0 CVT-RB 1080p has the same rounded rate as Block 1 CTA VIC16.
@@ -2778,6 +2799,7 @@ int main() {
     testDpScanout();
     testEdidStreamAndHotplug();
     testGopSupportStartAndExtAbiInvariants();
+    releaseTestMappings();
     printf("ALL TB710FU EXTERNAL DP TESTS PASSED!\n");
     return 0;
 }
