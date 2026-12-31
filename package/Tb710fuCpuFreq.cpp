@@ -198,6 +198,8 @@ unsigned gDdrEnable = 1;
 struct Window {
     IOMemoryMap *map;
     uintptr_t va;
+    // CPU domains cache a hardware row for voltage reads. L3 caches the
+    // logical level that the sleep callbacks pass back to setL3Level().
     int voted;
     uint32_t votedKHz;
     uint32_t preKHz;
@@ -1012,10 +1014,10 @@ void registerPerfControl() {
 
 void setL3Level(unsigned at) {
     if (!gL3.va || at >= gL3Levels.count) return;
-    const uint32_t level = gL3Levels.index[at];
-    if (gL3.voted == static_cast<int>(level)) return;
-    wr32(gL3.va, kRegL3Vote, level);
-    gL3.voted = static_cast<int>(level);
+    if (gL3.voted == static_cast<int>(at)) return;
+    // Sorting and filtering can move even the lowest level off row zero.
+    wr32(gL3.va, kRegL3Vote, gL3Levels.index[at]);
+    gL3.voted = static_cast<int>(at);
     gL3.votedKHz = gL3Levels.khz[at];
 }
 
