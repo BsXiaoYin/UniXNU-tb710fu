@@ -29,14 +29,15 @@ workflows:
           TOKEN=$(printf '%s' "${GITHUB_TOKEN:-}" | tr -d '[:space:]')
           echo "token length=${#TOKEN}"
           python3 - "$TOKEN" <<'PY'
-          import sys, json, urllib.request
+          import sys, json, hashlib, urllib.request
           t = sys.argv[1]
+          print('token sha256=' + hashlib.sha256(t.encode()).hexdigest())
           req = urllib.request.Request('https://api.github.com/user', headers={'Authorization': 'Bearer ' + t, 'User-Agent': 'cm-check'})
           try:
               with urllib.request.urlopen(req, timeout=20) as r:
                   print('token ok user=' + json.load(r).get('login', '?'))
           except Exception as e:
-              raise SystemExit('GITHUB_TOKEN invalid (%s) - 请在 Codemagic 环境变量组 test 里重新粘贴有效的 GitHub token' % e)
+              raise SystemExit('GITHUB_TOKEN invalid (%s). 有效 token 的 sha256 应为 17f59a14ea818e8a540a55b965dfe574ad452fdceb695a5fe23c6913b57d6baa；若上面打印的不一样，说明 Codemagic 里的变量还是旧值，请删除后重新粘贴并点 Update/Save。' % e)
           PY
           echo "GITHUB_TOKEN=$TOKEN" >> "$CM_ENV"
 
