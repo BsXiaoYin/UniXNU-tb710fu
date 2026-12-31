@@ -2609,11 +2609,86 @@ static unsigned dsiSendShortDcsRetry(uint8_t cmd)
 
 extern "C" bool tb710fu_touch_has_fw(void) __attribute__((weak_import));
 
+static volatile uint32_t gPanelSwitchInFlight;
+static volatile uint32_t gFlipInFlight;
+
+extern "C" bool tb710fu_panel_flip_enter(void)
+{
+    if (__atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_SEQ_CST) != 0u) return false;
+    __atomic_fetch_add(&gFlipInFlight, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_SEQ_CST) != 0u) {
+        __atomic_fetch_sub(&gFlipInFlight, 1u, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    return true;
+}
+
+extern "C" void tb710fu_panel_flip_leave(void)
+{
+    __atomic_fetch_sub(&gFlipInFlight, 1u, __ATOMIC_SEQ_CST);
+}
+
+// Not a system sleep: INTF0 still needs the shared TOP0 interrupt. Keep
+// the DSI hosts powered and freeze their flips until the DP owner has put
+// the original LM, DSC and CTL shadow registers back.
+static bool gLentToDp;
+extern "C" bool tb710fu_gop_lend_panel(bool acquire)
+{
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock) return false;
+    if (acquire) {
+        if (!IOLockTryLock(lock)) return false;
+    } else IOLockLock(lock);
+    bool ok = false;
+    if (acquire && !gLentToDp && gPanelPower.canSwitch() && !gSleepPanelOff) {
+        volatile uint32_t *ctl = scanoutCtl();
+        __atomic_store_n(&gPanelSwitchInFlight, 1u, __ATOMIC_SEQ_CST);
+        for (unsigned i = 0; ctl && i < 2000; ++i) {
+            if (__atomic_load_n(&gFlipInFlight, __ATOMIC_SEQ_CST) || scanoutWord(ctl, kCtlFlushStatus)) {
+                IODelay(20);
+                continue;
+            }
+            if (!(scanoutWord(ctl, kIntfBlockBase[0]) & 1u) ||
+                !(scanoutWord(ctl, kIntfBlockBase[1]) & 1u)) break;
+            if (dsiSendShortDcsPair(0x28u) == 1u && sleepToggleScanout(true) &&
+                __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) == 3u) {
+                gLentToDp = ok = true;
+            } else {
+                const bool restarted = sleepToggleScanout(false);
+                const unsigned rc = dsiSendShortDcsRetry(0x29u);
+                if (!restarted || rc != 1u) {
+                    gPanelPower.pendingOn = true;
+                    __atomic_store_n(&gSleepPanelOff, 1u, __ATOMIC_RELEASE);
+                }
+            }
+            break;
+        }
+        if (!ok) __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_SEQ_CST);
+    } else if (!acquire && gLentToDp) {
+        const bool running = sleepToggleScanout(false);
+        const unsigned rc = dsiSendShortDcsRetry(0x29u);
+        ok = running && rc == 1u;
+        gPanelPower.pendingOn = !ok;
+        if (!ok) __atomic_store_n(&gSleepPanelOff, 1u, __ATOMIC_RELEASE);
+        gLentToDp = false;
+        __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_SEQ_CST);
+        printf("TB710FU DP: panel return scan=%u on=%u\n", running, rc);
+    }
+    IOLockUnlock(lock);
+    return ok;
+}
+
 extern "C" void tb710fu_gop_sleep_suspend(void)
 {
+    // Acquire DP before the panel mutex, never in the reverse order.
+    tb710fu_dp_exit_exclusive();
     IOLock *lock = tb710fuPanelLock();
     if (!lock) return;
     IOLockLock(lock);
+    if (gLentToDp) {
+        IOLockUnlock(lock);
+        return;
+    }
     if (tb710fu_touch_has_fw && !tb710fu_touch_has_fw()) {
         snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport), "sus skip-no-touch-fw");
         IOLockUnlock(lock);
@@ -2787,7 +2862,7 @@ extern "C" int tb710fu_panel_switch_hz(unsigned targetHz)
 {
     IOLock *lock = tb710fuPanelLock();
     if (!lock || !IOLockTryLock(lock)) return -6;
-    const int rc = gPanelPower.canSwitch() ? tb710fu_panel_switch_hz_impl(targetHz, true) : -6;
+    const int rc = !gLentToDp && gPanelPower.canSwitch() ? tb710fu_panel_switch_hz_impl(targetHz, true) : -6;
     IOLockUnlock(lock);
     return rc;
 }
