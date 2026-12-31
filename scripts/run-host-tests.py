@@ -31,6 +31,13 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["-std=c++17", "-O2", "-UNDEBUG", "-idirafter", "tests/stubs"],
     ),
     (
+        "tb710fu_audio_session",
+        "c++",
+        ["tests/tb710fu_audio_session.cpp"],
+        [],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
         "tb710fu_camera_uvc",
         "c++",
         ["tests/tb710fu_camera_uvc.cpp"],
