@@ -250,10 +250,12 @@ IOSimpleLock *gPerfVoteLock[kDomains] = {};
 uint32_t gPerfDomainReady[kDomains] = {};
 uint32_t gCurLevelIdx[kDomains] = {};
 uint32_t gPerfCapLevel[kDomains] = {};
-uint32_t gPerfWiLevel[kDomains] = {};
-uint32_t gPerfUiLevel[kDomains] = {};
-uint32_t gPerfInLevel[kDomains] = {};
-uint32_t gPerfIdleKnee[kDomains] = {};
+// Immutable once gPerfDomainReady is published. A switch back to the
+// previous mode cannot pair its cached value with another mode's rows.
+struct PerfLevels {
+    uint32_t wi, ui, initiated, idleKnee;
+};
+PerfLevels gPerfLevels[kDomains][TbPower::Performance + 1] = {};
 uint32_t gScreenOffCached = 0;
 uint32_t gFramingCached = 0;
 uint32_t gTouchActiveCached = 0;
@@ -795,19 +797,10 @@ unsigned levelForKHz(unsigned d, uint32_t targetKHz) {
     return idx;
 }
 
-void setPerfLevelsForMode(unsigned d, int mode) {
+void initPerfLevels(unsigned d) {
     if (!gLevels[d].count) return;
-    const unsigned mi = TbPower::valid(mode) ? static_cast<unsigned>(mode) : 0u;
-    if (mi == TbPower::Performance) {
-        const unsigned top = gLevels[d].count - 1u;
-        __atomic_store_n(&gPerfWiLevel[d], top * 85u / 100u, __ATOMIC_RELAXED);
-        __atomic_store_n(&gPerfUiLevel[d], top * 75u / 100u, __ATOMIC_RELAXED);
-        __atomic_store_n(&gPerfInLevel[d], top * 75u / 100u, __ATOMIC_RELAXED);
-        __atomic_store_n(&gPerfIdleKnee[d], top * 35u / 100u, __ATOMIC_RELAXED);
-        return;
-    }
     // Target kHz per domain [mode: Balanced=0, Saver=1][domain 0..3][WI, UI, IN, Knee].
-    static constexpr uint32_t kTargetKHz[2][kDomains][4] = {
+    static constexpr uint32_t kTargetKHz[TbPower::Performance][kDomains][4] = {
         { // Balanced: low-voltage efficiency knees on SM8650 EPSS
             {1248000u, 1075200u,  902400u, 691200u}, // d0 A520
             {1497600u, 1286400u, 1075200u, 806400u}, // d1 A720-low
@@ -821,10 +814,14 @@ void setPerfLevelsForMode(unsigned d, int mode) {
             {1171200u,  998400u,  806400u, 614400u},
         },
     };
-    __atomic_store_n(&gPerfWiLevel[d], levelForKHz(d, kTargetKHz[mi][d][0]), __ATOMIC_RELAXED);
-    __atomic_store_n(&gPerfUiLevel[d], levelForKHz(d, kTargetKHz[mi][d][1]), __ATOMIC_RELAXED);
-    __atomic_store_n(&gPerfInLevel[d], levelForKHz(d, kTargetKHz[mi][d][2]), __ATOMIC_RELAXED);
-    __atomic_store_n(&gPerfIdleKnee[d], levelForKHz(d, kTargetKHz[mi][d][3]), __ATOMIC_RELAXED);
+    for (unsigned mode = 0; mode < TbPower::Performance; ++mode) {
+        const auto &khz = kTargetKHz[mode][d];
+        gPerfLevels[d][mode] = {levelForKHz(d, khz[0]), levelForKHz(d, khz[1]),
+                                levelForKHz(d, khz[2]), levelForKHz(d, khz[3])};
+    }
+    const unsigned top = gLevels[d].count - 1u;
+    gPerfLevels[d][TbPower::Performance] = {top * 85u / 100u, top * 75u / 100u,
+                                           top * 75u / 100u, top * 35u / 100u};
 }
 
 // Boot holds gLock before callbacks exist. After registration every writer
@@ -970,6 +967,7 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
     const bool wiActive = (wiEnd != 0u && timestamp < wiEnd);
     const uint32_t busyPm = __atomic_load_n(&gCurBusyPm[d], __ATOMIC_RELAXED);
     const uint32_t sampledMode = __atomic_load_n(&gPerfModeCached, __ATOMIC_ACQUIRE);
+    const PerfLevels &levels = gPerfLevels[d][sampledMode];
     const bool perfMode = sampledMode == TbPower::Performance;
     const bool touchAct = __atomic_load_n(&gTouchActiveCached, __ATOMIC_RELAXED) != 0u;
     const bool active = touchAct || busyPm >= 350u ||
@@ -977,17 +975,17 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
     uint32_t want = 0;
     if (ui) {
         if (wiActive && (active || busyPm >= 200u)) {
-            want = __atomic_load_n(&gPerfWiLevel[d], __ATOMIC_RELAXED);
+            want = levels.wi;
         } else if (active) {
-            want = __atomic_load_n(&gPerfUiLevel[d], __ATOMIC_RELAXED);
+            want = levels.ui;
         } else {
-            want = __atomic_load_n(&gPerfIdleKnee[d], __ATOMIC_RELAXED);
+            want = levels.idleKnee;
         }
     } else if (cls == PERFCONTROL_CLASS_USER_INITIATED) {
-        want = __atomic_load_n(active ? &gPerfInLevel[d] : &gPerfIdleKnee[d], __ATOMIC_RELAXED);
+        want = active ? levels.initiated : levels.idleKnee;
     } else { // PERFCONTROL_CLASS_NONUI
         if (!active) return;
-        want = __atomic_load_n(&gPerfInLevel[d], __ATOMIC_RELAXED);
+        want = levels.initiated;
     }
 
     (void)perfctlRaise(d, want, sampledMode);
@@ -1192,9 +1190,6 @@ void governorThread(void *, wait_result_t) {
             nanoseconds_to_absolutetime(framePolicy.interactionMs * 1000000ull, &interactionAbs);
             highFpsEnd = frameEnd = 0;
             submitWindow.reset();
-            for (unsigned d = 0; d < kDomains; ++d) {
-                if (ready[d]) setPerfLevelsForMode(d, mode);
-            }
             __atomic_store_n(&gPerfModeCached, static_cast<uint32_t>(mode), __ATOMIC_RELEASE);
         }
 
@@ -1296,7 +1291,7 @@ void governorThread(void *, wait_result_t) {
                 if (!l.count) continue;
                 cur[d] = l.count - 1;
                 ready[d] = true;
-                setPerfLevelsForMode(d, mode);
+                initPerfLevels(d);
                 newlyReady |= deferred & (1u << d);
             }
             if (d > 0 && busy[d] > maxPBusy) maxPBusy = busy[d];

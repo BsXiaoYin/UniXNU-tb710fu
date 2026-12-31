@@ -89,7 +89,8 @@ void wr32Relaxed(uintptr_t d, unsigned reg, unsigned value) {
     ++writes;
     if (insideWrite) { auto f = insideWrite; insideWrite = nullptr; f(); }
 }
-void setup(unsigned d) {
+void initPerfLevels(unsigned d);
+void setup(unsigned d, bool ready = true) {
     gDomain[d].va = d;
     gDomain[d].dcvsCtrl = 1;
     gLevels[d].count = 9;
@@ -99,11 +100,11 @@ void setup(unsigned d) {
         gLevels[d].khz[i] = (i + 2) * 200000;
     }
     gPerfVoteLock[d] = &locks[d];
-    gPerfDomainReady[d] = 1;
     gPerfCapLevel[d] = 8;
-    gPerfIdleKnee[d] = 2;
-    gPerfInLevel[d] = gPerfUiLevel[d] = 6;
-    gPerfWiLevel[d] = 7;
+    if (ready) {
+        initPerfLevels(d);
+        gPerfDomainReady[d] = 1;
+    }
 }
 void checkVote(unsigned d, unsigned i) {
     assert(!locks[d].held && irqEnabled);
@@ -215,14 +216,16 @@ bool sample(uint32_t cycle, unsigned thermalTaperPm, bool screenOff) {
     return false;
 }
 int main() {
-    setup(3);
+    setup(3, false);
     gDomain[3].usableRows = gLevels[3].count;
     gDomain[3].voted = -1;
-    gPerfDomainReady[3] = 0;
     insideWrite = [] { assert(!gPerfDomainReady[3] && gPerfCapLevel[3] == 2); };
     assert(sample(0, 1000, false));
     checkVote(3, 2);  // 800 MHz, no transient maximum
     assert(writes == 3 && gPerfDomainReady[3] && !governor.held);
+    assert(gPerfLevels[3][TbPower::Balanced].initiated == 4);
+    assert(gPerfLevels[3][TbPower::Saver].initiated == 3);
+    assert(gPerfLevels[3][TbPower::Performance].initiated == 6);
     assert(sample(0, 0, false));
     checkVote(3, 8);
     assert(sample(0, 0, true));
@@ -251,6 +254,7 @@ uint64_t stamp = ms;
 unsigned idleWakes, activeWakes, blocks, clears, timeout;
 bool dark = true;
 void (*duringEnqueue)();
+void (*beforePublish)();
 uint64_t mach_absolute_time() { return stamp; }
 bool tb710fu_backlight_is_off() { return dark; }
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
@@ -275,7 +279,6 @@ int switchTo(int mode, int error = 0) {
     return powerModeControl(nullptr, nullptr, 0, &req);
 }
 struct Governor {
-    bool ready[kDomains] = {false, false, true, false};
     bool deepIdle = true, fastPoll = false;
     uint32_t gDarkLongWaits = 0, gDarkShortWaits = 0;
     int mode = -1;
@@ -283,7 +286,9 @@ struct Governor {
     TbPower::SubmitWindow submitWindow{};
     void sample() {
         do {
-""" + section("        const bool darkPanel =", "        uint64_t ns = 0;") + r"""
+""" + section("        const bool darkPanel =", "            __atomic_store_n(&gPerfModeCached,") + r"""
+            if (beforePublish) { auto f = beforePublish; beforePublish = nullptr; f(); }
+""" + section("            __atomic_store_n(&gPerfModeCached,", "        uint64_t ns = 0;") + r"""
         } while (false);
     }
 };
@@ -301,7 +306,7 @@ int main() {
     cpu.sample();
     assert(timeout == 1000 && !blocks && clears == 1);
     assert(cpu.mode == Saver && cpu.interactionAbs == policies[Saver].interactionMs * ms);
-    assert(!cpu.frameEnd && !cpu.highFpsEnd && gPerfInLevel[2] == 3);
+    assert(!cpu.frameEnd && !cpu.highFpsEnd && gPerfLevels[2][gPerfModeCached].initiated == 3);
     assert(idleWakes == 1 && activeWakes == 1 && !gInteractionStart);
     // A second worker registering after the wake observes the same edge.
     tb710fu_governor_wait(32, stamp - ms);
@@ -310,7 +315,7 @@ int main() {
     cpu.fastPoll = true;
     duringEnqueue = [] { stamp += ms; assert(!switchTo(Performance)); };
     cpu.sample();
-    assert(cpu.mode == Performance && gPerfInLevel[2] == 6);
+    assert(cpu.mode == Performance && gPerfLevels[2][gPerfModeCached].initiated == 6);
     assert(timeout == 6 && clears == 3 && activeWakes == 2 && !gInteractionStart);
     // A fast vote based on the old Performance table loses to a mode change.
     gTouchActiveCached = 1;
@@ -320,7 +325,7 @@ int main() {
     assert(!beforeTry && !writes);
     cpu.fastPoll = false;
     cpu.sample();
-    assert(cpu.mode == Balanced && gPerfInLevel[2] == 4 && clears == 4);
+    assert(cpu.mode == Balanced && gPerfLevels[2][gPerfModeCached].initiated == 4 && clears == 4);
     perfctlCsw(CONTEXT_SWITCH, 5, stamp, 0, nullptr, &task, nullptr, nullptr);
     checkVote(2, 4);
     // A same-clock-tick change cannot disappear. Ordinary touch events
@@ -335,6 +340,32 @@ int main() {
     assert(clears == 6 && !blocks);
     tb710fu_governor_wait(6, stamp - ms);
     assert(blocks == 1);
+    // Preempt a Saver -> Performance update just before the governor
+    // publishes the new mode. Another writer switches back to Saver.
+    assert(!switchTo(Saver));
+    cpu.sample();
+    assert(cpu.mode == Saver);
+    unsigned cur = 4, down = 0;
+    assert(commitDomainVote(2, 0, 8, 1, false, 0, cur, down));
+    duringEnqueue = [] { stamp += ms; assert(!switchTo(Performance)); };
+    beforePublish = [] {
+        stamp += ms;
+        assert(!switchTo(Saver));
+        assert(gPerfModeCached == Saver && tb710fu_power_mode() == Saver);
+        perfcontrol_thread_data user{PERFCONTROL_CLASS_USER_INITIATED};
+        perfctlCsw(CONTEXT_SWITCH, 5, stamp, 0, nullptr, &user, nullptr, nullptr);
+        checkVote(2, 3);  // Saver 1 GHz, never Performance 1.6 GHz
+    };
+    cpu.sample();
+    assert(!beforePublish && cpu.mode == Performance && tb710fu_power_mode() == Saver);
+    // The stale governor publication cannot raise until the next sample.
+    assert(commitDomainVote(2, 0, 8, 1, false, 0, cur, down));
+    perfctlCsw(CONTEXT_SWITCH, 5, stamp, 0, nullptr, &task, nullptr, nullptr);
+    checkVote(2, 0);
+    cpu.sample();
+    assert(cpu.mode == Saver);
+    perfctlCsw(CONTEXT_SWITCH, 5, stamp, 0, nullptr, &task, nullptr, nullptr);
+    checkVote(2, 3);
 }
 """)
 

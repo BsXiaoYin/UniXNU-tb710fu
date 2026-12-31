@@ -36,9 +36,9 @@ int main() {
     gPowerMode = mode;
     gPerfModeCached = static_cast<uint32_t>(mode);
     gPerfVoteLock[d] = &locks[d];
+    initPerfLevels(d);
     gPerfDomainReady[d] = 1;
     gPerfCapLevel[d] = l.count - 1;
-    setPerfLevelsForMode(d, mode);
     constexpr uint64_t now = 100000;
     auto dispatch = [&](int cls, unsigned expected, unsigned start = 0) {
         gCurLevelIdx[d] = start;
@@ -83,12 +83,11 @@ int main() {
     mode = TbPower::Balanced;
     gPowerMode = mode;
     gPerfModeCached = static_cast<uint32_t>(mode);
-    setPerfLevelsForMode(d, mode);
     gFramingCached = 1;
-    dispatch(user, gPerfIdleKnee[d]);
+    dispatch(user, 4);
     gTouchActiveCached = 1;
-    dispatch(user, gPerfInLevel[d]);
-    dispatch(PERFCONTROL_CLASS_UI, gPerfUiLevel[d]);
+    dispatch(user, 7);
+    dispatch(PERFCONTROL_CLASS_UI, 11);
     gTouchActiveCached = 0;
     gFramingCached = 0;
     gPerfCapLevel[d] = 3;
