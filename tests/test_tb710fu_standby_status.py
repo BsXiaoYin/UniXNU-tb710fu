@@ -127,8 +127,21 @@ bool sleepToggleScanout(bool stop) {
 """
         source += part("../GopDisplaySupport.cpp", "static unsigned dsiSendShortDcsRetry(",
                        'extern "C" bool tb710fu_touch_has_fw(')
-        source += part("../GopDisplaySupport.cpp", 'extern "C" void tb710fu_gop_sleep_suspend(',
+        suspend = part("../GopDisplaySupport.cpp", 'extern "C" void tb710fu_gop_sleep_suspend(',
                        '/* Lenovo TB710FU NT36532 HFP-DFPS')
+        # An external display may still own the panel after the release request.
+        # Exercise that path only when the driver has the panel loan interface.
+        if "tb710fu_dp_exit_exclusive();" in suspend:
+            source += r"""
+#define TEST_DP_LOAN 1
+bool gLentToDp;
+unsigned releases;
+void tb710fu_dp_exit_exclusive() {
+    assert(!held);
+    ++releases;
+}
+"""
+        source += suspend
         source += r"""
 int main() {
     bool ready = false;
@@ -136,6 +149,14 @@ int main() {
     assert(tb710fu_gop_sleep_resume() && !stops && !acks);
     assert(!tb710fu_gop_scanout_stops());
     withFirmware = true;
+#ifdef TEST_DP_LOAN
+    gLentToDp = true;
+    const auto previous = releases;
+    tb710fu_gop_sleep_suspend();
+    assert(releases == previous + 1 && !held && !quiet && !stops);
+    assert(!tb710fu_gop_scanout_stops());
+    gLentToDp = false;
+#endif
     tb710fu_gop_sleep_suspend();
     tb710fu_gop_sleep_suspend();
     assert(tb710fu_gop_scanout_stops() == 1);
