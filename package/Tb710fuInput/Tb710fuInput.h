@@ -72,6 +72,7 @@ int tb710fu_torch_set_ma(int ma);
 /* Double-tap-to-wake enable (0/1). */
 int tb710fu_double_tap_wake_get(void);
 void tb710fu_double_tap_wake_set(int enabled);
+void tb710fu_touch_panel_changed(void);
 
 /* Keep-awake / no-sleep mode (0/1): screen off only, skip deep standby sleep. */
 int tb710fu_no_sleep_get(void);

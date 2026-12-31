@@ -923,6 +923,16 @@ extern "C" void tb710fu_backlight_init(void)
 
 extern "C" volatile uint32_t native_legacy_panel_off = 0u;
 
+extern "C" void tb710fu_sensors_panel_changed(void) __attribute__((weak_import));
+
+// Both workers re-read the current state, even if another edge arrived
+// between unlocking the backlight and sending this notification.
+static void notifyPanelChange()
+{
+    tb710fu_touch_panel_changed();
+    if (tb710fu_sensors_panel_changed) tb710fu_sensors_panel_changed();
+}
+
 // Under the backlight lock. Count successful hardware transitions only.
 // Mach uptime excludes platform sleep. No timer, display query or I2C read.
 static uint64_t gBlDarkStart, gBlDarkTotal;
@@ -1015,6 +1025,7 @@ static bool changeBacklightPower(bool on, uint32_t *ticket)
     }
     const bool ok = (gBlLastResult == 0);
     IOLockUnlock(lock);
+    if (ok) notifyPanelChange();
     // Wake the dark-panel CPU/GPU governor waits before the first UI frame.
     if (ok && on) tb710fu_interaction_started(mach_absolute_time());
     if (ok && penToken) tb710fu_pen_sleep_relit(penToken);
@@ -1074,6 +1085,7 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     if (gBlLastResult != 0) ++gBlFailures;
     const int rc = gBlLastResult;
     IOLockUnlock(lock);
+    if (!rc && (waking || sleeping)) notifyPanelChange();
     if (!rc && waking) tb710fu_interaction_started(mach_absolute_time());
     if (!rc && penToken) tb710fu_pen_sleep_relit(penToken);
     return rc;
