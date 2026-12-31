@@ -73,6 +73,8 @@ static const QcomPdDomain kDomains[] = {
     {"msm/modem/root_pd",  180u, kGpsSvc},
 };
 
+static uint32_t gSscDarkWaits;
+
 struct QrtrPkt {
     uint64_t arrivalMs;
     uint32_t epoch;
@@ -931,6 +933,8 @@ static void sscWorker(void *, wait_result_t)
             continue;
         }
         const bool panelOff = tb710fu_backlight_is_off();
+        if (panelOff)
+            __atomic_fetch_add(&gSscDarkWaits, 1u, __ATOMIC_RELAXED);
         (void)waitVar(&gSens.qrtrEvents, panelOff ? 1000u : (ramping ? 100u : 250u));
 
         serviceSensorQrtr();
@@ -1132,6 +1136,11 @@ extern "C" void tb710fu_sensors_start(void)
 extern "C" int32_t tb710fu_als_get_mlux(void)
 {
     return __atomic_load_n(&gSens.alsLastMlux, __ATOMIC_ACQUIRE);
+}
+
+extern "C" uint32_t tb710fu_ssc_dark_waits(void)
+{
+    return __atomic_load_n(&gSscDarkWaits, __ATOMIC_RELAXED);
 }
 
 extern "C" int tb710fu_accel_get_mms2(int32_t out[3])
