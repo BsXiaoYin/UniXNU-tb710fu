@@ -1333,6 +1333,25 @@ void btWorker(void *, wait_result_t)
                                  txLogCount, (unsigned)gVscShim.txBuf[0], (unsigned)op,
                                  (unsigned)gVscShim.txHave, wrc);
                     }
+                    if (!gVscShim.txStreamChunk && gVscShim.txHave >= 1u) {
+                        const uint8_t t0 = gVscShim.txBuf[0];
+                        const uint32_t n = gVscShim.txHave;
+                        if (t0 == 0x01u && n >= 4u) {
+                            const uint16_t op = uint16_t(gVscShim.txBuf[1]) | (uint16_t(gVscShim.txBuf[2]) << 8);
+                            if (op == 0x0428u || op == 0x043du || op == 0x0429u || op == 0x0405u || op == 0x0406u ||
+                                op == 0x0c03u || op == 0x0c1au || op == 0x0c26u || op == 0x0c29u || op == 0x0c56u ||
+                                op == 0x0c52u || op == 0x201du || op == 0x201eu)
+                                btprintf("hci cmd op=0x%04x len=%u wrc=%d\n", op, (unsigned)n, wrc);
+                        } else if (t0 == 0x03u || (t0 == 0x02u && n >= 100u)) {
+                            static uint32_t dataTx;
+                            ++dataTx;
+                            if (dataTx <= 24u || (dataTx % 200u) == 0u || wrc < 0)
+                                btprintf("h4 data #%u type=0x%02x handle=0x%04x len=%u wrc=%d\n", dataTx,
+                                         (unsigned)t0,
+                                         (unsigned)(uint16_t(gVscShim.txBuf[1]) | ((uint16_t)(gVscShim.txBuf[2] & 0x0fu) << 8)),
+                                         (unsigned)n, wrc);
+                        }
+                    }
                     // A failed transaction may already have sent a prefix.
                     // Stop this burst without replaying an ambiguous packet.
                     const bool written = gVscShim.commandWritten(wrc, gVscShim.txHave);
