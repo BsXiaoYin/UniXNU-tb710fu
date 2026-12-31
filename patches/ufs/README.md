@@ -10,8 +10,7 @@ See [boot compatibility](../../docs/TB710FU_BOOT_LAYOUT.md) before pairing a ker
 ## Current board series
 
 - 0013–0017 adapt the controller, root and Data partitions, queue and DPU.
-- 0018 pipelines large direct reads. The ESP adapter omits the legacy
-  LUN4 boot-success writer in 0019.
+- 0018 pipelines large direct reads. 0019 keeps the board LUN4 boot-success handling.
 - 0020 checks DMA reachability at the XNU translation granule. On 4 KiB
   kernels a 16 KiB-aligned virtual buffer and first physical address can
   hide three discontiguous pages. Each 4 KiB block must be translated
@@ -24,7 +23,13 @@ See [boot compatibility](../../docs/TB710FU_BOOT_LAYOUT.md) before pairing a ker
 - 0022 backports [ShengUfs slot length tracking](https://github.com/UniXNU/ShengUfs/commit/6f269e023aba97b9bb88d6904493bf62ea561a5b).
   Validate every 4 KiB page before changing the mapping. Under the DPU lock,
   replace the live pages, zero the retired tail and clean only this span.
-  Keep the eight 32 MiB slots and the existing full TLB synchronization.
+  Keep the existing 32 MiB slots and full-bank TLB synchronization. Apply
+  exactly one variant. The standard 0017 defines eight slots. With the
+  [external-display 0017](https://github.com/limingerf/UniXNU-tb710fu/pull/99),
+  the guarded variant covers 16 slots and includes the repeated last
+  page in the live span (up to 64 extra entries, bounded by the slot).
+  The host test runs the staged function through remap, shrink, unmap,
+  failed TLB sync and invalid input cases.
 
 The builder runs the command fixture twice, with the default 4 KiB flags
 and with the board's 16 KiB flag. These tests reproduce descriptor and
