@@ -372,6 +372,7 @@ uint64_t gDcvsDisplayWaitMach = 0;
 int gDcvsTempDeciC = 0;
 TbPower::CpuPeerThermal gDcvsPeerThermal = {};
 TbPower::GpuSample gDcvsSample = {};
+uint32_t gDcvsDarkWaits = 0;
 uint32_t gDcvsBcl = 0;
 uint32_t gDcvsForceLevel = 0;
 uint32_t gDcvsPendingCtrl = 0; // 1=acd0, 2=bcl0
@@ -1876,6 +1877,8 @@ void dcvsWorker(void *, wait_result_t)
 
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     for (;;) {
+        if (idleSleepMs == 1000u)
+            __atomic_fetch_add(&gDcvsDarkWaits, 1u, __ATOMIC_RELAXED);
         tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
         if (__atomic_load_n(&gGpuSleeping, __ATOMIC_ACQUIRE) != 0u) {
             if (level > 1u && hfiHealthy() && sendDcvsVote(1u)) {
@@ -2301,6 +2304,11 @@ extern "C" void native_adreno_display_fence_wait(void)
 }
 
 const TbPower::GpuSample *tb710fu_dcvs_sample() { return &gDcvsSample; }
+
+extern "C" uint32_t tb710fu_a750_dark_waits(void)
+{
+    return __atomic_load_n(&gDcvsDarkWaits, __ATOMIC_RELAXED);
+}
 
 extern "C" int tb710fu_a750_temp_deci_c(void)
 {

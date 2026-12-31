@@ -38,6 +38,10 @@ extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 extern uint64_t tb710fu_touch_last_mach(void);
 extern bool tb710fu_backlight_is_off(void);
 extern int tb710fu_a750_temp_deci_c(void);
+extern uint32_t tb710fu_a750_dark_waits(void);
+extern void tb710fu_wifi_idle_counts(uint32_t *, uint32_t *, uint32_t *) __attribute__((weak_import));
+extern uint32_t tb710fu_ssc_dark_waits(void) __attribute__((weak_import));
+extern uint32_t tb710fu_cdc_dark_waits(void) __attribute__((weak_import));
 }
 
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void);
@@ -1024,6 +1028,36 @@ int perfStatusControl(struct sysctl_oid *, void *, int, struct sysctl_req *req) 
     return SYSCTL_OUT(req, text, static_cast<size_t>(len) + 1u);
 }
 
+// Read cached counters only. A wait can be interrupted immediately, so
+// these independent samples describe policy choices, not elapsed time.
+uint32_t gDarkLongWaits = 0, gDarkShortWaits = 0;
+struct sysctl_oid gIdleStatusOid;
+int idleStatusControl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr) return EPERM;
+    if (!tb710fu_wifi_idle_counts || !tb710fu_ssc_dark_waits) return ENOTSUP;
+    uint32_t burst, quiet, wifiDark;
+    tb710fu_wifi_idle_counts(&burst, &quiet, &wifiDark);
+    uint64_t switches = 0;
+    for (const auto &cpu : gPerfCswCount)
+        switches += __atomic_load_n(&cpu.value, __ATOMIC_RELAXED);
+    char text[384];
+    const int n = snprintf(text, sizeof text,
+        "v=2 csw=%llu fast_up0=%u fast_up1=%u fast_up2=%u fast_up3=%u "
+        "cpu_dark_long=%u cpu_dark_short=%u gpu_dark=%u burst_waits=%u "
+        "quiet_waits=%u wifi_dark=%u ssc_dark=%u cdc_dark_waits=%lld",
+        static_cast<unsigned long long>(switches),
+        __atomic_load_n(&gPerfFastUps[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPerfFastUps[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPerfFastUps[2], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPerfFastUps[3], __ATOMIC_RELAXED),
+        __atomic_load_n(&gDarkLongWaits, __ATOMIC_RELAXED),
+        __atomic_load_n(&gDarkShortWaits, __ATOMIC_RELAXED),
+        tb710fu_a750_dark_waits(), burst, quiet, wifiDark, tb710fu_ssc_dark_waits(),
+        tb710fu_cdc_dark_waits ? static_cast<long long>(tb710fu_cdc_dark_waits()) : -1LL);
+    if (n < 0 || static_cast<size_t>(n) >= sizeof text) return EOVERFLOW;
+    return SYSCTL_OUT(req, text, static_cast<size_t>(n) + 1u);
+}
+
 void registerPerfStatus() {
     auto &oid = gPerfStatusOid;
     oid.oid_parent = &sysctl__kern_children;
@@ -1035,6 +1069,16 @@ void registerPerfStatus() {
     oid.oid_descr = "SM8650 cached EPSS and GPU votes (MHz), busy (%) and governor input (deci-C)";
     oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&oid);
+    auto &idle = gIdleStatusOid;
+    idle.oid_parent = &sysctl__kern_children;
+    idle.oid_number = OID_AUTO;
+    idle.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    idle.oid_name = "tb710fu_idle_stats";
+    idle.oid_handler = idleStatusControl;
+    idle.oid_fmt = "A";
+    idle.oid_descr = "TB710FU cumulative scheduler, GPU, network and sensor policy counters";
+    idle.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&idle);
 }
 
 void governorThread(void *, wait_result_t) {
@@ -1117,6 +1161,8 @@ void governorThread(void *, wait_result_t) {
         const unsigned waitMs = darkPanel
                                     ? (deepIdle ? 1000u : 250u)
                                     : (fastPoll ? 6u : policy.idleCpuMs);
+        if (darkPanel)
+            __atomic_fetch_add(deepIdle ? &gDarkLongWaits : &gDarkShortWaits, 1u, __ATOMIC_RELAXED);
         tb710fu_governor_wait(waitMs, lastT);
         const bool screenOff = tb710fu_backlight_is_off();
         const bool sleeping = __atomic_load_n(&gSleeping, __ATOMIC_ACQUIRE) != 0u;
