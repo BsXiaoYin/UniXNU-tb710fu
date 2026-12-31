@@ -38,7 +38,7 @@ static bool tb710fu_backlight_is_off() { assert(locked); return panelOff; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = 500000 * t; }
 """
         source += part("Tb710fuBacklightPm.cpp", "static uint64_t gBlDarkStart",
-                       'extern "C" bool tb710fu_backlight_power(bool on)')
+                       'static bool changeBacklightPower(')
         source += part("Tb710fuInputProbe.cpp", 'extern "C" int tb710fu_no_sleep_get(void)\n{',
                        'extern "C" bool tb710fu_touch_has_fw(void)')
         source += r"""
@@ -148,6 +148,180 @@ int main() {
     assert(tb710fu_gop_retry_on_power(&ready) && ready && acks == 8);
     assert(!tb710fu_gop_retry_on_power(&ready) && !quiet && !held && starts == 3);
     assert(tb710fu_gop_sleep_resume() && acks == 8); // second resume source
+}
+"""
+        self.compile_and_run(source)
+
+    def test_power_notices_with_and_without_a_board_restore(self):
+        source = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include "Tb710fuStandby.h"
+using IOLock = int;
+IOLock lockWord;
+bool locked, fail, gBlProbed = true, gBlEnabled = true, gAutoJumpNext;
+bool closed, panelReady = true, scanout = true;
+uint32_t gBlPowerGen, gBlPanelOff, native_legacy_panel_off, gBlSleeps, gBlWakes;
+uint32_t gBlNativeOwnsOff, gBlNativeSuppressedLogged, gBlNativeZero;
+int gBlLastResult;
+enum { kOpPowerOn, kOpPowerOff, kOpProbe };
+IOLock *ensure_bl_lock() { return &lockWord; }
+void IOLockLock(IOLock *) { assert(!locked); locked = true; }
+void IOLockUnlock(IOLock *) { assert(locked); locked = false; }
+int run_backlight_op(int op, unsigned) {
+    assert(locked && (op != kOpPowerOn || scanout));
+    return fail ? -1 : 0;
+}
+void PE_parse_boot_argn(const char *, int *, unsigned) { assert(false); }
+#define BL_LOG(...) ((void)0)
+uint64_t mach_absolute_time() { return 5; }
+void tb710fu_interaction_started(uint64_t) { assert(!locked); }
+void notifyPanelChange() { assert(!locked); }
+void tb710fu_pen_sleep_relit() { assert(!locked); }
+
+using IOReturn = int;
+using natural_t = unsigned;
+using vm_size_t = unsigned;
+enum { kIOReturnSuccess, kIOMessageSystemWillSleep, kIOMessageSystemWillNotSleep,
+       kIOMessageSystemWillPowerOn, kIOMessageSystemHasPoweredOn, ArmcpuWakeSource };
+struct IOService {
+    static IOService *getPMRootDomain() { static IOService root; return &root; }
+    unsigned claims = 0, active = 0;
+    const char *why = "";
+    void claimSystemWakeEvent(IOService *, unsigned, const char *s) { ++claims; why = s; }
+    void requestUserActive(void *, const char *) { ++active; }
+};
+uint32_t gStandbyWill, gStandbyRestored, gStandbyCancelled, gStandbyPowered;
+uint32_t gWakeByPower, gWakeByCover, gPogoPadEpoch, gPogoLedResyncPending;
+uint32_t gCdcKeepInSleep, reports;
+uint32_t gKeyResume, timerReleases, gKeyPowerPresses, gKeyWakes, gNoSleepEnabled, tb710fu_wake_ready = 1;
+enum { TB710FU_KEY_SAMPLE_POWER = 1 };
+struct { unsigned pending; } gSleepDrain;
+struct { unsigned last_reason; } armcpu_sleep_stats;
+Tb710fuWakeCycle gWakeCycle{};
+Tb710fuEntryKey gEntryKey{};
+void *gKeysDevice;
+bool standbyCoverClosed() { return closed; }
+void (*tb710fu_gop_sleep_suspend)() = [] { scanout = false; };
+bool (*tb710fu_gop_sleep_resume)() = [] { return scanout = panelReady; };
+bool (*tb710fu_gop_retry_on_power)(bool *) = [](bool *ready) {
+    if (scanout) return false;
+    *ready = scanout = panelReady;
+    return true;
+};
+void (*tb710fu_cdc_sleep_suspend)(), (*tb710fu_cdc_sleep_resume)();
+void (*tb710fu_a750_sleep_prepare)(), (*tb710fu_a750_sleep_resume)();
+void (*tb710fu_audio_sleep_suspend)(), (*tb710fu_audio_sleep_resume)();
+void (*tb710fu_cpu_sleep_prepare)(), (*tb710fu_cpu_sleep_resume)(), (*tb710fu_lpm_before_sleep)();
+void (*tb710fu_lpm_after_wake)() = [] { ++timerReleases; };
+unsigned (*tb710fu_cdc_usb_session)();
+void kbd_set_sleeping(bool) {}
+void torchPark(bool) {}
+void torchResume() {}
+void tb710fu_pen_pairing_set(int) {}
+void tb710fu_pen_dock_suspend(int) {}
+struct Tb710fuPenSleep { enum End { Waking, Cancelled }; };
+void beginPenSleep() {}
+void endPenSleep(Tb710fuPenSleep::End) {}
+void sleepDrainBegin() { gSleepDrain.pending = 1; }
+void reportStandbyResume(bool, bool) { ++reports; gSleepDrain.pending = 0; }
+#define TB710FU_LOG(...) ((void)0)
+"""
+        source += part("Tb710fuBacklightPm.cpp", "static uint64_t gBlDarkStart",
+                       'extern "C" int tb710fu_backlight_snapshot(')
+        source += part("Tb710fuBacklightPm.cpp", "static bool changeBacklightPower(",
+                       'extern "C" int tb710fu_backlight_set_level(')
+        source += part("Tb710fuInputProbe.cpp", "static bool finishStandbyDisplay(", "int32_t gStandbyFail")
+        source += r"""
+int main() {
+    auto *root = IOService::getPMRootDomain();
+    auto send = [](unsigned m) { assert(standbyNotice(nullptr, nullptr, m, nullptr, nullptr, 0) == 0); };
+    auto begin = [&] { send(kIOMessageSystemWillSleep); };
+    auto abort = [&] { send(kIOMessageSystemWillNotSleep); };
+    auto finish = [&] {
+        send(kIOMessageSystemWillPowerOn);
+        send(kIOMessageSystemHasPoweredOn);
+    };
+    uint64_t pwrSleepDeadlineNs = 1, sysSleepDeadlineNs = 1, pwrDownNs = 1, holdUntilNs = 1;
+    uint64_t wakePromoteRetryNs = 1, now = 0;
+    const char *wakePromoteReason = "HallCover";
+    bool pwrSwallowed = false;
+    uint32_t lastSleepNotice = 0, prevStable = 1;
+    auto sample = [&](uint32_t rising, uint32_t falling) {
+        now += 50000000u;
+"""
+        source += part("Tb710fuInputProbe.cpp", "const uint32_t notice = __atomic_load_n(&gStandbyWill",
+                       "if (__atomic_exchange_n(&gKeyResume")
+        source += part("Tb710fuInputProbe.cpp", "if (rising & TB710FU_KEY_SAMPLE_POWER)",
+                       "uint8_t hidSample = cur;")
+        source += r"""
+        prevStable = rising;
+    };
+    begin();
+    sample(0, 1); // release of the key that initiated sleep
+    assert(!pwrSleepDeadlineNs && !sysSleepDeadlineNs && !holdUntilNs);
+    assert(!wakePromoteRetryNs && !wakePromoteReason);
+    ++gStandbyRestored;
+    gKeyResume = 1;
+    gWakeByPower = 1;
+    armcpu_sleep_stats.last_reason = ArmcpuWakeSource;
+    finish();
+    assert(root->claims == 1 && root->active == 1 && reports == 1 && !tb710fu_backlight_is_off());
+    assert(!strcmp(root->why, "TB710FU power key"));
+    begin(); begin();
+    assert(!gKeyResume && timerReleases == 1);
+    assert(gWakeCycle.ownsOff && tb710fu_backlight_is_off());
+    finish(); // stale PON and ArmCpu wake reason, no second board restore
+    assert(!tb710fu_backlight_is_off() && !gSleepDrain.pending);
+    assert(root->claims == 1 && root->active == 1 && reports == 1);
+    assert(tb710fu_backlight_power(false));
+    finish(); // duplicate message
+    assert(tb710fu_backlight_is_off());
+    begin(); abort();
+    assert(tb710fu_backlight_is_off()); // already off on entry
+    begin();
+    sample(1, 0);
+    assert(pwrSwallowed && tb710fu_backlight_is_off());
+    begin();
+    abort();
+    assert(!tb710fu_backlight_is_off() && !gEntryKey.press());
+    sample(0, 1);
+    assert(!pwrSleepDeadlineNs);
+    begin();
+    scanout = true;
+    assert(tb710fu_backlight_power(true) && tb710fu_backlight_power(false));
+    abort();
+    assert(tb710fu_backlight_is_off()); // a newer owner blanked the panel
+    assert(tb710fu_backlight_power(true));
+    begin();
+    closed = true;
+    abort();
+    assert(tb710fu_backlight_is_off());
+    closed = false;
+    assert(tb710fu_backlight_power(true));
+    fail = true;
+    begin();
+    assert(!gWakeCycle.ownsOff && !tb710fu_backlight_is_off());
+    abort();
+    fail = false;
+    begin();
+    abort();
+    assert(!tb710fu_backlight_is_off());
+    begin();
+    panelReady = false;
+    finish();
+    assert(tb710fu_backlight_is_off() && !locked && !gWakeCycle.pending);
+    sample(1, 0);
+    sample(0, 1);
+    assert(tb710fu_backlight_is_off() && !pwrSleepDeadlineNs);
+    panelReady = true;
+    sample(1, 0);
+    sample(0, 1);
+    assert(!tb710fu_backlight_is_off() && !pwrSleepDeadlineNs);
+    sample(1, 0);
+    sample(0, 1);
+    assert(pwrSleepDeadlineNs > now); // ordinary short press after a successful retry
 }
 """
         self.compile_and_run(source)

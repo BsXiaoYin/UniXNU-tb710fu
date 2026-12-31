@@ -8,15 +8,36 @@
 // though the board was never parked. Only the platform restore callback makes
 // the power, cover and ArmCpu reason fields valid for this transition.
 struct Tb710fuWakeCycle {
-    uint32_t before;
-    bool pending;
+    uint32_t before, offGeneration;
+    bool pending, ownsOff;
 
     void begin(uint32_t restores) {
+        // Repeated WillSleep notifications must not lose the original edge.
+        if (!pending || before != restores) ownsOff = false;
         before = restores;
         pending = true;
     }
     bool restored(uint32_t restores) const { return pending && before != restores; }
-    void finish() { pending = false; }
+    void finish() { pending = ownsOff = false; }
+};
+
+// Only a fresh debounced press during sleep entry can request an explicit
+// relight. Its release must not schedule another sleep. Board restore drains
+// the request without changing PMIC or ArmCpu wake attribution.
+struct Tb710fuEntryKey {
+    enum : uint32_t { Idle, Entering, Pressed };
+    uint32_t state;
+
+    void begin() {
+        uint32_t value = Idle;
+        __atomic_compare_exchange_n(&state, &value, Entering, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    bool press() {
+        uint32_t value = Entering;
+        return __atomic_compare_exchange_n(&state, &value, Pressed, false, __ATOMIC_ACQ_REL,
+                                           __ATOMIC_ACQUIRE) || value == Pressed;
+    }
+    bool finish() { return __atomic_exchange_n(&state, Idle, __ATOMIC_ACQ_REL) == Pressed; }
 };
 
 // The key that put us to sleep may still be held. Wait for release, then
