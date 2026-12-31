@@ -1,0 +1,100 @@
+workflows:
+  tb710fu-dev-build:
+    name: TB710FU dev e01cf32 (kernel prelink)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: 26.6
+      groups:
+        - test
+      vars:
+        UNIXNU_COMMIT: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+        ADRENO740_COMMIT: 0bd6c5e4528833401bd635224862c3f111587866
+    scripts:
+      - name: Toolchain and host tools
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$CM_ENV"
+          brew install llvm lld mtools dtc unifdef ninja cmake bison || true
+          echo "PATH=/opt/homebrew/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH" >> "$CM_ENV"
+          command -v ninja cmake dtc mtype mcopy unifdef
+          df -h .
+
+      - name: Check GitHub token
+        script: |
+          set -euo pipefail
+          TOKEN=$(printf '%s' "${GITHUB_TOKEN:-}" | tr -d '[:space:]')
+          echo "token length=${#TOKEN}"
+          python3 - "$TOKEN" <<'PY'
+          import sys, json, urllib.request
+          t = sys.argv[1]
+          req = urllib.request.Request('https://api.github.com/user', headers={'Authorization': 'Bearer ' + t, 'User-Agent': 'cm-check'})
+          try:
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  print('token ok user=' + json.load(r).get('login', '?'))
+          except Exception as e:
+              raise SystemExit('GITHUB_TOKEN invalid (%s) - 请在 Codemagic 环境变量组 test 里重新粘贴有效的 GitHub token' % e)
+          PY
+          echo "GITHUB_TOKEN=$TOKEN" >> "$CM_ENV"
+
+      - name: Checkout pinned UniXNU and Adreno740
+        script: |
+          set -euo pipefail
+          mkdir -p .work
+          rm -rf .work/UniXNU .work/Adreno740
+          git init -q .work/UniXNU
+          git -C .work/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C .work/UniXNU fetch --depth 1 origin "$UNIXNU_COMMIT"
+          git -C .work/UniXNU checkout -q FETCH_HEAD
+          git init -q .work/Adreno740
+          git -C .work/Adreno740 remote add origin https://github.com/UniXNU/Adreno740.git
+          git -C .work/Adreno740 fetch --depth 1 origin "$ADRENO740_COMMIT"
+          git -C .work/Adreno740 checkout -q FETCH_HEAD
+          git -C .work/UniXNU submodule update --init --depth 1 -- kits/XnuPrelink kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/SoftwareAES drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal kits/ArmSmmu4K kits/AdrenoFirmware kits/AdrenoPM4
+          revision=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["xnu_prelink"]["commit"])')
+          git -C .work/UniXNU/kits/XnuPrelink fetch --unshallow origin main || true
+          git -C .work/UniXNU/kits/XnuPrelink checkout -q "$revision"
+          git -C .work/UniXNU update-index --cacheinfo "160000,$revision,kits/XnuPrelink"
+
+      - name: Configure and host checks
+        script: |
+          set -euo pipefail
+          python3 tools/ci_kernel.py configure
+          python3 scripts/check_usb_cdc_protocol.py
+          python3 scripts/check_usb_cdc_hardware.py
+          python3 scripts/check_usb_cdc_transport.py
+          python3 scripts/check_boot_mark_names.py
+          python3 scripts/check-tb710fu-power-host.py
+
+      - name: Build native arm64e kernel
+        script: |
+          set -euo pipefail
+          JOBS=4 python3 tools/ci_kernel.py native
+
+      - name: Prelink kernel
+        script: |
+          set -euo pipefail
+          python3 tools/ci_kernel.py prelink
+
+      - name: Build CoreAudio HAL
+        script: |
+          set -euo pipefail
+          python3 scripts/build-tb710fu-audio-hal.py .work/artifacts/audio-hal arm64e-apple-macos15.0
+
+      - name: Verify fileset and L2 GPU
+        script: |
+          set -euo pipefail
+          work=$(cat .work/resolved-work.txt)
+          python3 .work/UniXNU/drivers/DarwinBoot/Test/test-kernel-parser.py "$work/kernel/kernel.macho" 2>&1 | tee .work/artifacts/loader-parser.log
+          python3 tools/verify/verify_kernel_l2.py --kernel "$work/kernel/kernel.macho" --archive "$work/tree/build/tb710fu-a750/libTb710fuA750.a" --report .work/artifacts/l2-gpu-verify.json
+
+      - name: Collect artifacts
+        script: |
+          set -euo pipefail
+          python3 tools/ci_kernel.py collect
+          shasum -a 256 .work/artifacts/kernel/kernel.macho
+    artifacts:
+      - .work/artifacts/**
