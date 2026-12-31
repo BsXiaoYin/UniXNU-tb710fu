@@ -958,7 +958,9 @@ extern "C" int tb710fu_backlight_snapshot(uint32_t *edges, uint64_t *awakeMs,
     return dark ? 1 : 0;
 }
 
-extern "C" bool tb710fu_backlight_power(bool on)
+// For a sleep transition, capture or check the physical edge under the
+// same lock as the I2C operation. Ordinary requests remain idempotent.
+static bool changeBacklightPower(bool on, uint32_t *ticket)
 {
     IOLock *lock = ensure_bl_lock();
     if (!lock) return false;
@@ -977,13 +979,13 @@ extern "C" bool tb710fu_backlight_power(bool on)
         return false;
     }
     const bool currentlyOff = (__atomic_load_n(&gBlPanelOff, __ATOMIC_ACQUIRE) != 0u);
-    if (on && !currentlyOff) {
+    if (currentlyOff != on) {
         IOLockUnlock(lock);
-        return true;
+        return !ticket;
     }
-    if (!on && currentlyOff) {
+    if (ticket && on && *ticket != __atomic_load_n(&gBlPowerGen, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(lock);
-        return true;
+        return false;
     }
     /* Physical SY7758 LEDs extinguish immediately on kOpPowerOff, so keep the
      * last rendered GOP scanout intact instead of painting 25.6 MiB solid black;
@@ -993,6 +995,7 @@ extern "C" bool tb710fu_backlight_power(bool on)
     gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
     if (gBlLastResult == 0) {
         accountPanelEdge(on);
+        if (ticket && !on) *ticket = __atomic_load_n(&gBlPowerGen, __ATOMIC_RELAXED);
         __atomic_store_n(&gBlPanelOff, on ? 0u : 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&native_legacy_panel_off, on ? 0u : 1u, __ATOMIC_RELEASE);
         if (on) {
@@ -1026,6 +1029,21 @@ extern "C" bool tb710fu_backlight_is_off(void)
 extern "C" uint32_t tb710fu_backlight_power_gen(void)
 {
     return __atomic_load_n(&gBlPowerGen, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool tb710fu_backlight_power(bool on)
+{
+    return changeBacklightPower(on, nullptr);
+}
+
+extern "C" bool tb710fu_backlight_park(uint32_t *offGeneration)
+{
+    return offGeneration && changeBacklightPower(false, offGeneration);
+}
+
+extern "C" bool tb710fu_backlight_unpark(uint32_t offGeneration)
+{
+    return changeBacklightPower(true, &offGeneration);
 }
 
 extern "C" int tb710fu_backlight_set_level(uint32_t level)
