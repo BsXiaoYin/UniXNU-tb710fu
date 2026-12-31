@@ -712,7 +712,17 @@ public:
 
         bool needStartThread = false;
         IOLockLock(qLock);
+        if (queue.paused[camIdx] & tb710fu_uvc::kPortSuspended) {
+            // AppleUSBHost suspends the virtual port during enumeration and
+            // resumes it implicitly when a client opens the device; no
+            // PORT_RESUME callback arrives before the first data request.
+            // A request on an endpoint proves the host is active again.
+            queue.pause(camIdx, tb710fu_uvc::kPortSuspended, false);
+        }
         if (queue.paused[camIdx] || devices.byCam[camIdx] != dev) {
+            printf("TB710FU UVC: NotReady cam=%u ep=0x%02x bulk=%d paused=0x%x byCam=%p dev=%p cfg=%u\n",
+                   camIdx, (unsigned)epAddr, isBulk ? 1 : 0, (unsigned)queue.paused[camIdx],
+                   (void *)devices.byCam[camIdx], (void *)dev, (unsigned)cfgVal[camIdx]);
             IOLockUnlock(qLock);
             return kIOReturnNotReady;
         }
