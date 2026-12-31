@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Run the EPSS governor and perfcontrol callbacks with a model of the hardware slots."""
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+import unittest
+
+
+PACKAGE = Path(__file__).resolve().parents[1] / "package"
+SOURCE = (PACKAGE / "Tb710fuCpuFreq.cpp").read_text(encoding="utf-8")
+
+
+def section(start, end):
+    i = SOURCE.index(start)
+    return SOURCE[i:SOURCE.index(end, i)]
+
+
+PREAMBLE = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <initializer_list>
+#include "Tb710fuPowerPolicy.h"
+struct IOMemoryMap;
+struct IOLock { bool held; };
+IOLock governor{};
+IOLock *gLock = &governor;
+void IOLockLock(IOLock *m) { assert(!m->held); m->held = true; }
+void IOLockUnlock(IOLock *m) { assert(m->held); m->held = false; }
+struct IOSimpleLock { bool held; };
+using IOInterruptState = bool;
+using perfcontrol_class_t = int;
+enum perfcontrol_event { CONTEXT_SWITCH, IDLE };
+enum { PERFCONTROL_CLASS_IDLE, PERFCONTROL_CLASS_BACKGROUND, PERFCONTROL_CLASS_UTILITY,
+       PERFCONTROL_CLASS_NONUI, PERFCONTROL_CLASS_USER_INITIATED, PERFCONTROL_CLASS_UI,
+       PERFCONTROL_CLASS_ABOVEUI, PERFCONTROL_CLASS_REALTIME, PERFCONTROL_CLASS_KERNEL };
+struct perfcontrol_thread_data {
+    perfcontrol_class_t perfctl_class;
+};
+struct perfcontrol_cpu_counters {};
+""" + section("constexpr unsigned kDomains", "constexpr uint64_t kDomainBase") + section(
+    "constexpr unsigned kDomainHwSlots", "// Runtime-populated"
+) + section("constexpr uint32_t kRegPerfState", "constexpr uint32_t kXoKHz") + section(
+    "uint32_t gSleepCycle =", "struct sysctl_oid gSleepCpuOid"
+) + section(
+    "struct Window {", "struct LlccCpussState {"
+) + section("unsigned gPerfCtlEnabled", "inline uint32_t rd32") + r"""
+unsigned gCpuDomain[kCpus] = {0, 3, 3, 1, 1, 2};
+uint32_t gPeerRise[kDomains], gCurBusyPm[kDomains];
+Window gDomain[kDomains];
+Levels gLevels[kDomains];
+IOSimpleLock locks[kDomains];
+unsigned slots[kDomains][3], writes, attempts;
+bool irqEnabled = true;
+void (*beforeTry)();
+void (*insideWrite)();
+bool IOSimpleLockTryLock(IOSimpleLock *lock) {
+    ++attempts;
+    assert(lock);
+    if (beforeTry) { auto f = beforeTry; beforeTry = nullptr; f(); }
+    if (lock->held) return false;
+    lock->held = true;
+    return true;
+}
+void IOSimpleLockUnlock(IOSimpleLock *lock) { assert(lock->held); lock->held = false; }
+IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock) {
+    const bool saved = irqEnabled;
+    irqEnabled = false;
+    assert(!lock->held);
+    lock->held = true;
+    return saved;
+}
+void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState saved) {
+    assert(!irqEnabled);
+    IOSimpleLockUnlock(lock);
+    irqEnabled = saved;
+}
+void wr32Relaxed(uintptr_t d, unsigned reg, unsigned value) {
+    assert(d < kDomains && (!gPerfVoteLock[d] || gPerfVoteLock[d]->held));
+    const unsigned slot = (reg - kRegPerfState) / 4;
+    assert(slot < kDomainHwSlots[d]);
+    slots[d][slot] = value;
+    ++writes;
+    if (insideWrite) { auto f = insideWrite; insideWrite = nullptr; f(); }
+}
+void setup(unsigned d) {
+    gDomain[d].va = d;
+    gDomain[d].dcvsCtrl = 1;
+    gLevels[d].count = 9;
+    for (unsigned i = 0; i < 9; ++i) {
+        // EPSS LUT filtering leaves gaps in the hardware indices.
+        gLevels[d].index[i] = 2 * i + 1;
+        gLevels[d].khz[i] = (i + 2) * 200000;
+    }
+    gPerfVoteLock[d] = &locks[d];
+    gPerfDomainReady[d] = 1;
+    gPerfCapLevel[d] = 8;
+    gPerfIdleKnee[d] = 2;
+    gPerfInLevel[d] = gPerfUiLevel[d] = 6;
+    gPerfWiLevel[d] = 7;
+}
+void checkVote(unsigned d, unsigned i) {
+    assert(!locks[d].held && irqEnabled);
+    assert(gCurLevelIdx[d] == i);
+    assert(gDomain[d].voted == gLevels[d].index[i]);
+    assert(gDomain[d].votedKHz == gLevels[d].khz[i]);
+    for (unsigned j = 0; j < kDomainHwSlots[d]; ++j)
+        assert(slots[d][j] == gLevels[d].index[i]);
+}
+""" + section("unsigned levelForKHz(", "void updateWiActiveEnd(").replace(
+    '__asm__ volatile("dsb sy" ::: "memory");', '__atomic_thread_fence(__ATOMIC_SEQ_CST);'
+) + section("void perfctlCsw(", "void registerPerfControl(")
+
+
+class CpuFreqTests(unittest.TestCase):
+    def run_cpp(self, test):
+        with tempfile.TemporaryDirectory() as tmp:
+            cpp = Path(tmp) / "epss.cpp"
+            cpp.write_text(PREAMBLE + test, encoding="utf-8")
+            exe = cpp.with_suffix(".exe")
+            compiler = shlex.split(os.environ.get("CXX", "c++"))
+            flags = shlex.split(os.environ.get("CXXFLAGS", ""))
+            subprocess.run([*compiler, *flags, "-UNDEBUG", "-std=c++17", "-I", str(PACKAGE),
+                            str(cpp), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_domain_vote_arbitration(self):
+        self.run_cpp(r"""
+unsigned cur, down;
+int main() {
+    setup(3);
+    setup(2);
+    // A governor cap lands just before the scheduler acquires the lock.
+    beforeTry = [] { assert(commitDomainVote(3, 1, 3, 3, false, 0, cur, down)); };
+    perfctlRaise(3, 7);
+    checkVote(3, 3);
+    assert(gPerfFastUps[3] == 1 && writes == 6);
+    // A competing boost during the first of three EPSS writes must never
+    // split a vote. A different domain can still raise its own request.
+    insideWrite = [] {
+        assert(!irqEnabled && gCurLevelIdx[3] == 3);
+        perfctlRaise(3, 8);
+        perfctlRaise(2, 7);
+    };
+    assert(commitDomainVote(3, 5, 8, 3, false, 0, cur, down));
+    checkVote(3, 5);
+    checkVote(2, 7);
+    assert(writes == 10 && gPerfFastUps[3] == 1);
+    // Already satisfied boosts stay off the lock.
+    const unsigned before = attempts;
+    assert(!perfctlRaise(3, 5) && attempts == before);
+    // A second fast writer cannot interleave either.
+    insideWrite = [] {
+        assert(gCurLevelIdx[3] == 5 && gDomain[3].voted == gLevels[3].index[5]);
+        assert(!perfctlRaise(3, 8));
+    };
+    perfctlRaise(3, 7);
+    checkVote(3, 7);
+    assert(writes == 13 && gPerfFastUps[3] == 2);
+    assert(!commitDomainVote(3, 1, 8, 2, true, 0, cur, down));
+    assert(cur == 7 && down == 1);
+    assert(commitDomainVote(3, 1, 8, 2, true, 0, cur, down));
+    checkVote(3, 5);
+    // A cap overrides both smoothing and the peer floor immediately.
+    assert(commitDomainVote(3, 8, 1, 12, true, 2000000, cur, down));
+    checkVote(3, 1);
+    assert(down == 0);
+    assert(commitDomainVote(3, 1, 5, 12, false, 1250000, cur, down));
+    checkVote(3, 5);
+    assert(cur == 1 && gPeerRise[3] == 1);
+    gPerfCapLevel[3] = 8;
+    beforeTry = [] { gScreenOffCached = 1; };
+    perfctlRaise(3, 8);
+    checkVote(3, 5);
+    gScreenOffCached = 0;
+    // No perfcontrol registration or allocation failure.
+    gPerfVoteLock[3] = nullptr;
+    gPerfDomainReady[3] = 0;
+    assert(commitDomainVote(3, 0, 0, 1, false, 0, cur, down));
+    perfcontrol_thread_data ui{PERFCONTROL_CLASS_UI};
+    perfctlCsw(CONTEXT_SWITCH, 1, 100, 0, nullptr, &ui, nullptr, nullptr);
+    checkVote(3, 0);
+}
+""")
+
+    def test_governor_publishes_the_first_capped_vote(self):
+        self.run_cpp(r"""
+constexpr unsigned kRegEnable = 0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kXoKHz = 19200;
+uint32_t rd32(uintptr_t, unsigned reg) { assert(reg == kRegEnable); return 1; }
+bool filterTurboForDomain(unsigned) { return false; }
+void buildLevels(Window &, Levels &, bool) { assert(false); }
+unsigned cur[kDomains], down[kDomains], changes[kDomains], deferred;
+uint64_t mhzNs[kDomains], busyNs[kDomains];
+bool ready[kDomains];
+TbPower::CpuDomainActivity activity[kDomains];
+bool sample(uint32_t cycle, unsigned thermalTaperPm, bool screenOff) {
+    constexpr int mode = TbPower::Balanced, cpuTemp = 660;
+    const auto &framePolicy = TbPower::policies[mode];
+    constexpr bool fastPoll = false, framing = false, highFps = false, peerReady = false;
+    constexpr unsigned ns = 1000, gFramePct = 42;
+    const uint32_t kHotCapKHz[kDomains] = {0, 0, 0, 900000};
+    uint64_t maxPBusy = 0, busy[kDomains] = {0, 0, 0, 1000};
+    do {
+""" + section("        unsigned newlyReady = 0;", "        // Keep the two-sample") + r"""
+        assert(!newlyReady && maxPBusy == 1000);
+        IOLockUnlock(gLock);
+        return true;
+    } while (false);
+    return false;
+}
+int main() {
+    setup(3);
+    gDomain[3].usableRows = gLevels[3].count;
+    gDomain[3].voted = -1;
+    gPerfDomainReady[3] = 0;
+    insideWrite = [] { assert(!gPerfDomainReady[3] && gPerfCapLevel[3] == 2); };
+    assert(sample(0, 1000, false));
+    checkVote(3, 2);  // 800 MHz, no transient maximum
+    assert(writes == 3 && gPerfDomainReady[3] && !governor.held);
+    assert(sample(0, 0, false));
+    checkVote(3, 8);
+    assert(sample(0, 0, true));
+    checkVote(3, 3);  // 1000 MHz, under the 1152 MHz screen-off cap
+    gSleepCycle = 2;
+    assert(!sample(0, 0, false) && !governor.held);
+    assert(writes == 9);
+    checkVote(3, 3);
+}
+""")
+
+    def test_sleep_drains_raises_and_invalidates_old_samples(self):
+        self.run_cpp(r"""
+Window gL3{};
+Levels gL3Levels{};
+struct { bool ready; unsigned curLevel; } gDdr{true, 5};
+unsigned resumes;
+void setL3Level(unsigned level) {
+    assert(governor.held && irqEnabled && (sleepCycle() & 1u));
+    gL3.voted = level;
+}
+bool sendCpuDdrVote(unsigned level) {
+    assert(governor.held && irqEnabled && (sleepCycle() & 1u));
+    gDdr.curLevel = level;
+    return true;
+}
+uint64_t mach_absolute_time() { return 10; }
+extern "C" void tb710fu_interaction_started(uint64_t) {
+    assert(!governor.held && !(sleepCycle() & 1u));
+    ++resumes;
+}
+""" + section('extern "C" void tb710fu_cpu_sleep_prepare(', '// The touch and display workloops') + r"""
+unsigned cur, down;
+int main() {
+    setup(3);
+    setup(2);
+    gL3.va = 1;
+    gL3.voted = 4;
+    gL3Levels.count = 6;
+    assert(perfctlRaise(3, 6));
+    assert(perfctlRaise(2, 7));
+    const uint32_t old = sleepCycle();
+    assert(lockAwakeSample(old));
+    IOLockUnlock(gLock);
+    // Attempt a boost on another, not-yet-parked domain during the first
+    // PM write. Duplicate notifications must not overwrite the saved votes.
+    insideWrite = [] {
+        assert(governor.held && !irqEnabled && !perfctlRaise(3, 8));
+    };
+    tb710fu_cpu_sleep_prepare();
+    assert(!insideWrite && gL3.voted == 0 && gDdr.curLevel == 0);
+    const auto parked = sleepCycle();
+    const auto count = writes;
+    tb710fu_cpu_sleep_prepare();
+    assert(writes == count && sleepCycle() == parked);
+    assert(!lockAwakeSample(old) && !lockAwakeSample(parked) && !governor.held);
+    assert(!perfctlRaise(3, 8) && !gPerfCapLevel[2] && !gPerfCapLevel[3]);
+    checkVote(3, 0);
+    checkVote(2, 0);
+    tb710fu_cpu_sleep_resume();
+    tb710fu_cpu_sleep_resume();
+    assert(resumes == 1 && gL3.voted == 4 && gDdr.curLevel == 5);
+    assert(!lockAwakeSample(old) && !lockAwakeSample(parked));
+    assert(!perfctlRaise(3, 8)); // no new cap yet
+    assert(lockAwakeSample(sleepCycle()));
+    assert(commitDomainVote(3, 1, 4, 3, false, 0, cur, down));
+    IOLockUnlock(gLock);
+    assert(perfctlRaise(3, 8));
+    checkVote(3, 4);
+    // A scheduler request stalled before acquiring its lock cannot cross
+    // a complete sleep/resume cycle even after a new cap was installed.
+    beforeTry = [] {
+        tb710fu_cpu_sleep_prepare();
+        tb710fu_cpu_sleep_resume();
+        assert(lockAwakeSample(sleepCycle()));
+        assert(commitDomainVote(3, 2, 8, 1, false, 0, cur, down));
+        IOLockUnlock(gLock);
+    };
+    assert(commitDomainVote(3, 1, 8, 1, false, 0, cur, down));
+    assert(!perfctlRaise(3, 8) && !beforeTry);
+    checkVote(3, 2);
+    assert(perfctlRaise(3, 8));
+    checkVote(3, 8);
+}
+""")
+
+
+if __name__ == "__main__":
+    unittest.main()
