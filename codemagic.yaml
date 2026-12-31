@@ -5,8 +5,6 @@ workflows:
     max_build_duration: 120
     environment:
       xcode: 26.6
-      groups:
-        - test
       vars:
         UNIXNU_COMMIT: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
         ADRENO740_COMMIT: 0bd6c5e4528833401bd635224862c3f111587866
@@ -22,34 +20,12 @@ workflows:
           echo "PATH=/opt/homebrew/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH" >> "$CM_ENV"
           command -v ninja cmake dtc mtype mcopy unifdef
           df -h .
-
-      - name: Check GitHub token
-        script: |
-          set -euo pipefail
-          TOKEN=$(printf '%s' "${GITHUB_TOKEN:-}" | tr -d '[:space:]')
-          echo "token length=${#TOKEN}"
-          echo "env vars matching token/github (names only):"
-          env | cut -d= -f1 | grep -iE 'github|token|gh_' | sort || true
-          python3 - "$TOKEN" <<'PY'
-          import sys, os, json, hashlib, urllib.request
-          t = sys.argv[1]
-          print('GITHUB_TOKEN sha256=' + hashlib.sha256(t.encode()).hexdigest())
-          for name in ('GH_TOKEN', 'GITHUB_TOKEN'):
-              v = (os.environ.get(name) or '').strip()
-              if v:
-                  print(name + ' sha256=' + hashlib.sha256(v.encode()).hexdigest() + ' len=' + str(len(v)))
-          req = urllib.request.Request('https://api.github.com/user', headers={'Authorization': 'Bearer ' + t, 'User-Agent': 'cm-check'})
-          try:
-              with urllib.request.urlopen(req, timeout=20) as r:
-                  print('token ok user=' + json.load(r).get('login', '?'))
-          except Exception as e:
-              raise SystemExit('GITHUB_TOKEN invalid (%s). 有效 token 的 sha256 应为 17f59a14ea818e8a540a55b965dfe574ad452fdceb695a5fe23c6913b57d6baa；若上面打印的不一样，说明 Codemagic 里的变量还是旧值，请删除后重新粘贴并点 Update/Save。' % e)
-          PY
-          echo "GITHUB_TOKEN=$TOKEN" >> "$CM_ENV"
+          echo "token env present: GITHUB_TOKEN=${GITHUB_TOKEN:+yes} GH_TOKEN=${GH_TOKEN:+yes}"
 
       - name: Checkout pinned UniXNU and Adreno740
         script: |
           set -euo pipefail
+          unset GITHUB_TOKEN GH_TOKEN || true
           mkdir -p .work
           rm -rf .work/UniXNU .work/Adreno740
           git init -q .work/UniXNU
@@ -69,6 +45,7 @@ workflows:
       - name: Configure and host checks
         script: |
           set -euo pipefail
+          unset GITHUB_TOKEN GH_TOKEN || true
           python3 tools/ci_kernel.py configure
           python3 scripts/check_usb_cdc_protocol.py
           python3 scripts/check_usb_cdc_hardware.py
@@ -79,11 +56,13 @@ workflows:
       - name: Build native arm64e kernel
         script: |
           set -euo pipefail
+          unset GITHUB_TOKEN GH_TOKEN || true
           JOBS=4 python3 tools/ci_kernel.py native
 
       - name: Prelink kernel
         script: |
           set -euo pipefail
+          unset GITHUB_TOKEN GH_TOKEN || true
           python3 tools/ci_kernel.py prelink
 
       - name: Build CoreAudio HAL
