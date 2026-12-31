@@ -1865,6 +1865,7 @@ void dcvsWorker(void *, wait_result_t)
     uint64_t prevTime = mach_absolute_time(), quietNs = 0, lastFenceTime = 0, highRateTime = 0;
     uint64_t downshiftNs = 0, tempAgeNs = 0;
     bool tempValid = true;
+    uint64_t litCursor = gDcvsSample.submissions.snapshot();
     uint32_t prevSub = 0, prevRet = 0;
     (void)native_adreno_fences(&prevSub, &prevRet);
     bool cooling = false;
@@ -1935,9 +1936,20 @@ void dcvsWorker(void *, wait_result_t)
             printf("TB710FU A750: hfi_ctrl feat=%u en=0 rc=%u hdr=%08x err=%08x\n", feat, r, hdr, err);
             if (pendCtrl == 2u && r == AdrenoHfiSuccess && !err) gDcvsBcl = 3u;
         }
+        bool resetFrames;
+        const uint32_t litJobs = gDcvsSample.submissions.consume(litCursor, resetFrames);
+        const bool screenOn = !tb710fu_backlight_is_off();
+        if (resetFrames || !screenOn) lastFenceTime = highRateTime = 0;
         uint64_t fenceAgeNs = 1000000000ull;
         if (lastFenceTime && now >= lastFenceTime) {
             absolutetime_to_nanoseconds(now - lastFenceTime, &fenceAgeNs);
+        }
+        if (screenOn && litJobs) {
+            // A 120/144 Hz stream can have just one submission per sample.
+            const bool consecutiveFrame = fenceAgeNs && fenceAgeNs <= 20000000ull;
+            if (litJobs >= 2u || consecutiveFrame) highRateTime = now;
+            lastFenceTime = now;
+            fenceAgeNs = 0;
         }
         uint64_t highRateAgeNs = 1000000000ull;
         if (highRateTime && now >= highRateTime) {
@@ -1948,7 +1960,6 @@ void dcvsWorker(void *, wait_result_t)
         if (lastTouch && now >= lastTouch) {
             absolutetime_to_nanoseconds(now - lastTouch, &touchAgeNs);
         }
-        const bool screenOn = !tb710fu_backlight_is_off();
         const auto &policy = TbPower::policies[mode];
         const bool extended = stockDvfs == 1u && gDcvsBcl == 1u;
         const unsigned ceiling = TbPower::gpuCeiling(kTop, extended);
@@ -1959,8 +1970,8 @@ void dcvsWorker(void *, wait_result_t)
         if (lastDispWait && now >= lastDispWait) {
             absolutetime_to_nanoseconds(now - lastDispWait, &displayWaitAgeNs);
         }
-        bool dispBoost = screenOn && (displayWaitAgeNs <= timing.displayWaitNs ||
-                                      highRateAgeNs <= timing.highRateNs);
+        const bool dispBoost = screenOn && (displayWaitAgeNs <= timing.displayWaitNs ||
+                                            highRateAgeNs <= timing.highRateNs);
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         // 4-sample (~24 ms, ~2-frame) EWMA prevents 6 ms single-tick aliasing from
@@ -1982,18 +1993,7 @@ void dcvsWorker(void *, wait_result_t)
         // A busy submit lock or an unretired fence cannot qualify as idle.
         watching = arm && known && curSub == curRet && curSub == prevSub;
         if (arm && !watching) __atomic_store_n(&gDcvsIdleArmed, 0u, __ATOMIC_RELEASE);
-        if (known && curSub != prevSub) {
-            // At 120/144 Hz a short sampling window can see just one submit per
-            // tick. Count consecutive frames too, without boosting an isolated job.
-            const bool consecutiveFrame = fenceAgeNs && fenceAgeNs <= 20000000ull;
-            if (screenOn && (curSub - prevSub >= 2u || consecutiveFrame)) {
-                highRateTime = now;
-                dispBoost = true;
-            }
-            prevSub = curSub;
-            lastFenceTime = now;
-            fenceAgeNs = 0;
-        }
+        if (known) prevSub = curSub;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
         __atomic_store_n(&gDcvsEwmaBusy, ewmaPct, __ATOMIC_RELAXED);
         // Only genuine heavy 3D rendering suppresses secondary-core PSCI C4;
@@ -2310,10 +2310,12 @@ extern "C" void tb710fu_a750_start(void)
 // the first submission of an idle wait. All HFI access stays on dcvsWorker.
 extern "C" void tb710fu_a750_job_submitted(void)
 {
-    if (!__atomic_load_n(&gDcvsIdleArmed, __ATOMIC_ACQUIRE) || tb710fu_backlight_is_off() ||
-        __atomic_load_n(&gGpuSleeping, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE)) return;
-    if (__atomic_exchange_n(&gDcvsIdleArmed, 0u, __ATOMIC_ACQ_REL))
+    const bool lit = !tb710fu_backlight_is_off() &&
+                     !__atomic_load_n(&gGpuSleeping, __ATOMIC_ACQUIRE) &&
+                     !__atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE);
+    gDcvsSample.submissions.record(lit);
+    if (lit && __atomic_load_n(&gDcvsIdleArmed, __ATOMIC_ACQUIRE) &&
+        __atomic_exchange_n(&gDcvsIdleArmed, 0u, __ATOMIC_ACQ_REL))
         tb710fu_interaction_started(mach_absolute_time());
 }
 

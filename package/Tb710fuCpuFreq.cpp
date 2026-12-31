@@ -34,7 +34,6 @@
 
 extern "C" {
 extern uint64_t tb710fu_cpu_idle_mach(int cpu);
-extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 extern uint64_t tb710fu_touch_last_mach(void);
 extern bool tb710fu_backlight_is_off(void);
 extern int tb710fu_a750_temp_deci_c(void);
@@ -1070,8 +1069,8 @@ void governorThread(void *, wait_result_t) {
     TbPower::SubmitWindow submitWindow = {};
     TbPower::FrameStartup startup = {};
     nanoseconds_to_absolutetime(static_cast<uint64_t>(gFrameMs) * 1000000ull, &frameAbs);
-    uint32_t submits = 0, retired = 0;
-    native_adreno_fences(&submits, &retired);
+    const auto &submissions = tb710fu_dcvs_sample()->submissions;
+    uint64_t litCursor = submissions.snapshot();
 
     uint64_t winNs = 0;
     uint64_t mhzNs[kDomains] = {};
@@ -1136,22 +1135,19 @@ void governorThread(void *, wait_result_t) {
             if (gBwmonDdr.ready) ddrBwMbps = sampleBwmon(gBwmonDdr, kBwmonDdrRegs);
         }
 
-        // Background GPU jobs still count toward load. They should not
-        // request a display FPS floor while the physical LEDs are off.
-        if (screenOff) {
+        // A dark burst can finish between two polls, including the wake poll.
+        // Only jobs accepted with the panel lit can request display floors.
+        bool resetFrames;
+        const uint32_t delta = submissions.consume(litCursor, resetFrames);
+        if (screenOff || resetFrames) {
             highFpsEnd = frameEnd = 0;
             submitWindow.reset();
         }
-        if (frameAbs) {
-            uint32_t now = 0, retNow = 0, delta = 0;
-            if (native_adreno_fences(&now, &retNow)) {
-                if (!screenOff) delta = now - submits;
-                submits = now;
-                if (delta != 0u) {
-                    const uint64_t hold = mode == TbPower::Saver && frameAbs > interactionAbs
-                                              ? interactionAbs : frameAbs;
-                    frameEnd = t + hold;
-                }
+        if (frameAbs && !screenOff) {
+            if (delta != 0u) {
+                const uint64_t hold = mode == TbPower::Saver && frameAbs > interactionAbs
+                                          ? interactionAbs : frameAbs;
+                frameEnd = t + hold;
             }
             if (submitWindow.update(ns, delta)) {
                 // Two quick submissions or four within 250 ms (continuous UI drag,
