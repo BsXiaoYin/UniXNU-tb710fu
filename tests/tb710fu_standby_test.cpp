@@ -39,6 +39,17 @@ static void panelPower()
 
 int main()
 {
+    Tb710fuTouchResume touch{};
+    touch.park(false);
+    const auto entered = touch.ticket();
+    touch.park(true);
+    const auto restored = touch.ticket();
+    assert(!touch.ready(entered) && touch.ready(restored));
+    const auto settling = touch.ticket();
+    assert(!touch.ready(restored) && !touch.ready(settling));
+    touch.park(false);
+    assert(touch.ready(touch.ticket()) && !touch.consume(settling));
+    assert(touch.consume(touch.ticket()) && !touch.consume(touch.ticket()));
     Tb710fuWakeCycle cycle{};
     assert(!cycle.restored(9));
     cycle.begin(9);

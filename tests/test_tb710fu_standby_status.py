@@ -178,7 +178,8 @@ void PE_parse_boot_argn(const char *, int *, unsigned) { assert(false); }
 uint64_t mach_absolute_time() { return 5; }
 void tb710fu_interaction_started(uint64_t) { assert(!locked); }
 void notifyPanelChange() { assert(!locked); }
-void tb710fu_pen_sleep_relit() { assert(!locked); }
+uint64_t tb710fu_pen_sleep_token() { return 0; }
+void tb710fu_pen_sleep_relit(uint64_t) { assert(!locked); }
 
 using IOReturn = int;
 using natural_t = unsigned;
@@ -201,6 +202,12 @@ struct { unsigned pending; } gSleepDrain;
 struct { unsigned last_reason; } armcpu_sleep_stats;
 Tb710fuWakeCycle gWakeCycle{};
 Tb710fuEntryKey gEntryKey{};
+Tb710fuTouchResume gTouchResume{};
+unsigned gTouchCancelResume, touchWakes;
+using event_t = void *;
+void thread_wakeup(event_t e) { assert(e == &gTouchResume && scanout); ++touchWakes; }
+bool gTorchBoardRestored;
+void (*tb710fu_lpm_exit_masked)();
 void *gKeysDevice;
 bool standbyCoverClosed() { return closed; }
 void (*tb710fu_gop_sleep_suspend)() = [] { scanout = false; };
@@ -232,7 +239,8 @@ void reportStandbyResume(bool, bool) { ++reports; gSleepDrain.pending = 0; }
                        'extern "C" int tb710fu_backlight_snapshot(')
         source += part("Tb710fuBacklightPm.cpp", "static bool changeBacklightPower(",
                        'extern "C" int tb710fu_backlight_set_level(')
-        source += part("Tb710fuInputProbe.cpp", "static bool finishStandbyDisplay(", "int32_t gStandbyFail")
+        source += part("Tb710fuInputProbe.cpp", "void restoreStandby()\n{", "volatile int32_t gCdcKeepInSleep")
+        source += part("Tb710fuInputProbe.cpp", "static void resumeTouchAfterPanel(", "int32_t gStandbyFail")
         source += r"""
 int main() {
     auto *root = IOService::getPMRootDomain();
@@ -262,24 +270,27 @@ int main() {
     sample(0, 1); // release of the key that initiated sleep
     assert(!pwrSleepDeadlineNs && !sysSleepDeadlineNs && !holdUntilNs);
     assert(!wakePromoteRetryNs && !wakePromoteReason);
-    ++gStandbyRestored;
-    gKeyResume = 1;
+    restoreStandby();
+    assert(!touchWakes && gTouchResume.parked(gTouchResume.ticket()));
     gWakeByPower = 1;
     armcpu_sleep_stats.last_reason = ArmcpuWakeSource;
     finish();
+    assert(touchWakes == 1 && !gTouchCancelResume && gTouchResume.consume(gTouchResume.ticket()));
     assert(root->claims == 1 && root->active == 1 && reports == 1 && !tb710fu_backlight_is_off());
     assert(!strcmp(root->why, "TB710FU power key"));
     begin(); begin();
     assert(!gKeyResume && timerReleases == 1);
     assert(gWakeCycle.ownsOff && tb710fu_backlight_is_off());
     finish(); // stale PON and ArmCpu wake reason, no second board restore
+    assert(touchWakes == 2 && gTouchCancelResume == 1 && gTouchResume.consume(gTouchResume.ticket()));
     assert(!tb710fu_backlight_is_off() && !gSleepDrain.pending);
     assert(root->claims == 1 && root->active == 1 && reports == 1);
     assert(tb710fu_backlight_power(false));
     finish(); // duplicate message
-    assert(tb710fu_backlight_is_off());
+    assert(tb710fu_backlight_is_off() && touchWakes == 2);
     begin(); abort();
     assert(tb710fu_backlight_is_off()); // already off on entry
+    assert(touchWakes == 3 && gTouchCancelResume == 2);
     begin();
     sample(1, 0);
     assert(pwrSwallowed && tb710fu_backlight_is_off());
@@ -311,17 +322,74 @@ int main() {
     begin();
     panelReady = false;
     finish();
+    const auto beforeRetry = touchWakes;
     assert(tb710fu_backlight_is_off() && !locked && !gWakeCycle.pending);
     sample(1, 0);
     sample(0, 1);
     assert(tb710fu_backlight_is_off() && !pwrSleepDeadlineNs);
+    assert(touchWakes == beforeRetry && gTouchResume.parked(gTouchResume.ticket()));
     panelReady = true;
     sample(1, 0);
     sample(0, 1);
     assert(!tb710fu_backlight_is_off() && !pwrSleepDeadlineNs);
+    assert(touchWakes == beforeRetry + 1 && gTouchResume.consume(gTouchResume.ticket()));
     sample(1, 0);
     sample(0, 1);
     assert(pwrSleepDeadlineNs > now); // ordinary short press after a successful retry
+    assert(touchWakes == beforeRetry + 1);
+}
+"""
+        self.compile_and_run(source)
+
+    def test_touch_check_reuses_resume_and_rejects_a_stale_settle(self):
+        source = r"""
+#include <cassert>
+#include <cstring>
+#include "Tb710fuStandby.h"
+Tb710fuTouchResume gTouchResume{};
+bool gStop, dark, darkAtSettle, parkAtRead;
+enum { TB710FU_NVT_OK, TB710FU_NVT_EVENT_BUF, TB710FU_NVT_EVENT_BUF_E };
+struct tb710fu_nvt_fw_info {};
+struct Chip { unsigned event_buf; } gChip{TB710FU_NVT_EVENT_BUF};
+unsigned reads, reloads, goodBuffer, lastRecoveryMach;
+bool tb710fu_backlight_is_off() { return dark; }
+void IOSleep(unsigned ms) { assert(ms == 35); dark = darkAtSettle; }
+int tb710fu_nvt_read_fw_info(Chip *, unsigned buf, tb710fu_nvt_fw_info *) {
+    ++reads;
+    if (parkAtRead) gTouchResume.park(false);
+    return goodBuffer == buf ? TB710FU_NVT_OK : -1;
+}
+unsigned mach_absolute_time() { return 42; }
+void recoverTouchController(const char *why) { assert(!strcmp(why, "resume")); ++reloads; }
+bool run() {
+    const auto touchTicket = gTouchResume.ticket();
+    do {
+        if (gTouchResume.phase(touchTicket) == Tb710fuTouchResume::Pending) {
+"""
+        source += part("Tb710fuInputProbe.cpp", "// Allow NT36532 TDDI clocks", "struct tb710fu_nvt_point rawPoints")
+        source += r"""
+        return true;
+    } while (false);
+    return false;
+}
+int main() {
+    gTouchResume.park(false);
+    assert(gTouchResume.ready(gTouchResume.ticket()));
+    darkAtSettle = true;
+    assert(!run() && !reads);
+    darkAtSettle = false;
+    goodBuffer = TB710FU_NVT_EVENT_BUF_E;
+    assert(run() && reads == 2 && !reloads && gChip.event_buf == goodBuffer);
+    assert(run() && reads == 2);
+    gTouchResume.park(true);
+    assert(gTouchResume.ready(gTouchResume.ticket()));
+    goodBuffer = 0;
+    parkAtRead = true;
+    assert(!run() && reads == 3 && !reloads && gTouchResume.parked(gTouchResume.ticket()));
+    parkAtRead = false;
+    assert(gTouchResume.ready(gTouchResume.ticket()));
+    assert(!run() && reloads == 1 && lastRecoveryMach == 42);
+    assert(run() && reloads == 1);
 }
 """
         self.compile_and_run(source)

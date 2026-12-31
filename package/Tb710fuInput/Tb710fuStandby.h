@@ -40,6 +40,35 @@ struct Tb710fuEntryKey {
     bool finish() { return __atomic_exchange_n(&state, Idle, __ATOMIC_ACQ_REL) == Pressed; }
 };
 
+// The PM notifier and the key worker can both finish the same display
+// resume. Keep a generation with the phase so neither a late completion
+// nor a touch worker settling for 35 ms can consume the next transition.
+struct Tb710fuTouchResume {
+    enum : uint32_t { Running, Entering, Restored, Pending, Mask = 3u };
+    uint32_t state;
+
+    uint32_t ticket() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE); }
+    static uint32_t phase(uint32_t t) { return t & Mask; }
+    static bool parked(uint32_t t) { return phase(t) == Entering || phase(t) == Restored; }
+    static uint32_t running(uint32_t t) { return t & ~Mask; }
+
+    // Only the serialized PM entry and masked board restore start epochs.
+    void park(bool restored) {
+        const uint32_t next = running(ticket()) + (Mask + 1u);
+        __atomic_store_n(&state, next | (restored ? Restored : Entering), __ATOMIC_RELEASE);
+    }
+    bool ready(uint32_t t) {
+        const uint32_t next = running(t) | Pending;
+        return parked(t) && __atomic_compare_exchange_n(&state, &t, next, false,
+                                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    bool consume(uint32_t t) {
+        const uint32_t next = running(t);
+        return phase(t) == Pending && __atomic_compare_exchange_n(&state, &t, next, false,
+                                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+};
+
 // The key that put us to sleep may still be held. Wait for release, then
 // require two consecutive pressed samples at 20 ms intervals. A failed
 // observer transaction cannot be interpreted as a release or a press.
