@@ -988,6 +988,8 @@ extern "C" bool tb710fu_backlight_power(bool on)
     /* Physical SY7758 LEDs extinguish immediately on kOpPowerOff, so keep the
      * last rendered GOP scanout intact instead of painting 25.6 MiB solid black;
      * waking then shows the frame immediately without a lit-black flash. */
+    // A delayed successful relight must not end the next sleep request.
+    const uint64_t penToken = on ? tb710fu_pen_sleep_token() : 0;
     gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
     if (gBlLastResult == 0) {
         accountPanelEdge(on);
@@ -1012,6 +1014,7 @@ extern "C" bool tb710fu_backlight_power(bool on)
     IOLockUnlock(lock);
     // Wake the dark-panel CPU/GPU governor waits before the first UI frame.
     if (ok && on) tb710fu_interaction_started(mach_absolute_time());
+    if (ok && penToken) tb710fu_pen_sleep_relit(penToken);
     return ok;
 }
 
@@ -1037,6 +1040,7 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     const bool currentlyOff = tb710fu_backlight_is_off();
     const bool waking = level && currentlyOff;
     const bool sleeping = !level && !currentlyOff;
+    const uint64_t penToken = waking ? tb710fu_pen_sleep_token() : 0;
     gBlLastResult = run_backlight_op(kOpSetLevel, level);
     if (gBlLastResult == 0) {
         ++gBlSets;
@@ -1053,6 +1057,7 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     const int rc = gBlLastResult;
     IOLockUnlock(lock);
     if (!rc && waking) tb710fu_interaction_started(mach_absolute_time());
+    if (!rc && penToken) tb710fu_pen_sleep_relit(penToken);
     return rc;
 }
 
