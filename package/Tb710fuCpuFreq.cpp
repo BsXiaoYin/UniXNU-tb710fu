@@ -52,6 +52,8 @@ namespace {
 int gPowerMode = TbPower::Balanced;
 uint64_t gInteractionStart = 0;
 uint64_t gPolicyChanged = 0;
+// Keep the bright idle residency check for short, intermittent foreground work.
+int gLatencyPolicy = TbPower::A720Dispatch | TbPower::BrightIdleStreak;
 struct sysctl_oid gPowerModeOid;
 // PM changes this under gLock. Odd means parked. An even value identifies
 // one awake interval, so a sample spanning a complete suspend is stale too.
@@ -61,6 +63,7 @@ int gSleepSavedL3 = -1;
 int gSleepDdrRc = -1;
 char gSleepCpuReport[160] = "cpu_sleep: init";
 struct sysctl_oid gSleepCpuOid;
+struct sysctl_oid gLatencyPolicyOid;
 
 int powerModeControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
     int mode = tb710fu_power_mode();
@@ -68,6 +71,16 @@ int powerModeControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req
     if (err || !req->newptr) return err;
     if (!TbPower::valid(mode)) return EINVAL;
     if (__atomic_exchange_n(&gPowerMode, mode, __ATOMIC_RELEASE) != mode)
+        tb710fu_governor_policy_changed();
+    return 0;
+}
+
+int latencyPolicyControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int options = tb710fu_latency_policy();
+    const int err = sysctl_handle_int(oid, &options, 0, req);
+    if (err || !req->newptr) return err;
+    if (options & ~TbPower::LatencyMask) return EINVAL;
+    if (__atomic_exchange_n(&gLatencyPolicy, options, __ATOMIC_RELEASE) != options)
         tb710fu_governor_policy_changed();
     return 0;
 }
@@ -83,6 +96,17 @@ void registerPowerMode() {
     oid.oid_descr = "SM8650 energy mode: 0 automatic, 1 low, 2 high";
     oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&oid);
+
+    auto &latency = gLatencyPolicyOid;
+    latency.oid_parent = &sysctl__kern_children;
+    latency.oid_number = OID_AUTO;
+    latency.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    latency.oid_name = "tb710fu_latency_policy";
+    latency.oid_handler = latencyPolicyControl;
+    latency.oid_fmt = "I";
+    latency.oid_descr = "Automatic mode flags: 1 A720 dispatch, 2 bright idle streak, 4 early GPU vote";
+    latency.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&latency);
 }
 
 int sleepCpuSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
@@ -1589,6 +1613,16 @@ void governorThread(void *, wait_result_t) {
 
 extern "C" int tb710fu_power_mode(void) {
     return __atomic_load_n(&gPowerMode, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int tb710fu_latency_policy(void) {
+    return __atomic_load_n(&gLatencyPolicy, __ATOMIC_ACQUIRE);
+}
+
+// Called by the board-generated ArmCpu idle hook. No locks or clocks here.
+extern "C" bool tb710fu_balanced_idle_guard(void) {
+    return (tb710fu_latency_policy() & TbPower::BrightIdleStreak) &&
+           tb710fu_power_mode() == TbPower::Balanced;
 }
 
 extern "C" void tb710fu_cpu_sleep_prepare(void) {

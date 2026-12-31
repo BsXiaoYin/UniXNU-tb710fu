@@ -298,6 +298,7 @@ int main() {
     Governor cpu;
     sysctl_req read{};
     assert(!powerModeControl(nullptr, nullptr, 0, &read) && read.old == Balanced);
+    assert(tb710fu_balanced_idle_guard());
     assert(switchTo(3) == EINVAL && switchTo(Saver, EIO) == EIO);
     assert(!switchTo(Balanced) && !idleWakes && !activeWakes);
     // Switch during a one-second dark wait. The same tick must use the
@@ -306,6 +307,7 @@ int main() {
     cpu.sample();
     assert(timeout == 1000 && !blocks && clears == 1);
     assert(cpu.mode == Saver && cpu.interactionAbs == policies[Saver].interactionMs * ms);
+    assert(!tb710fu_balanced_idle_guard());
     assert(!cpu.frameEnd && !cpu.highFpsEnd && gPerfLevels[2][gPerfModeCached].initiated == 3);
     assert(idleWakes == 1 && activeWakes == 1 && !gInteractionStart);
     // A second worker registering after the wake observes the same edge.
@@ -326,6 +328,7 @@ int main() {
     cpu.fastPoll = false;
     cpu.sample();
     assert(cpu.mode == Balanced && gPerfLevels[2][gPerfModeCached].initiated == 4 && clears == 4);
+    assert(tb710fu_balanced_idle_guard());
     perfctlCsw(CONTEXT_SWITCH, 5, stamp, 0, nullptr, &task, nullptr, nullptr);
     checkVote(2, 4);
     // A same-clock-tick change cannot disappear. Ordinary touch events
@@ -366,6 +369,25 @@ int main() {
     assert(cpu.mode == Saver);
     perfctlCsw(CONTEXT_SWITCH, 5, stamp, 0, nullptr, &task, nullptr, nullptr);
     checkVote(2, 3);
+    sysctl_req options{};
+    constexpr int defaults = A720Dispatch | BrightIdleStreak;
+    assert(!latencyPolicyControl(nullptr, nullptr, 0, &options) && options.old == defaults);
+    const auto wakes = activeWakes;
+    for (int mask : {-1, 8, 15}) {
+        options.newptr = &mask;
+        assert(latencyPolicyControl(nullptr, nullptr, 0, &options) == EINVAL);
+    }
+    int value = LatencyMask;
+    options.newptr = &value;
+    options.error = EIO;
+    assert(latencyPolicyControl(nullptr, nullptr, 0, &options) == EIO);
+    assert(activeWakes == wakes && tb710fu_latency_policy() == defaults);
+    stamp += ms;
+    options.error = 0;
+    assert(!latencyPolicyControl(nullptr, nullptr, 0, &options));
+    assert(!latencyPolicyControl(nullptr, nullptr, 0, &options));
+    assert(activeWakes == wakes + 1 && tb710fu_latency_policy() == LatencyMask);
+    assert(tb710fu_power_mode() == Saver);
 }
 """)
 
