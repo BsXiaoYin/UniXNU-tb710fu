@@ -8,8 +8,9 @@ static void panelPower()
 {
     Tb710fuPanelPower panel{};
     bool masked = false;
-    unsigned off = 0, on = 0;
+    unsigned off = 0, on = 0, starts = 0;
     auto mask = [&](bool quiet) { assert(masked != quiet); masked = quiet; };
+    auto start = [&] { assert(masked && !panel.canSwitch()); ++starts; return true; };
     auto send = [&](unsigned cmd) {
         assert(masked && !panel.canSwitch());
         if (cmd == 0x28) {
@@ -17,17 +18,23 @@ static void panelPower()
             return 5u; // Display Off might have latched despite a timeout.
         }
         assert(cmd == 0x29);
-        return ++on < 3 ? 5u : 1u;
+        return ++on < 2 ? 5u : 1u;
     };
-    assert(panel.canSwitch() && panel.resume(send, mask) == 0);
+    assert(panel.canSwitch() && panel.resume(send, mask, start) == 0 && !starts);
     assert(panel.suspend(send, mask) == 5 && masked && !panel.canSwitch());
-    assert(panel.suspend(send, mask) == 0 && off == 1);
-    assert(panel.resume(send, mask) == 5 && on == 2 && !masked && !panel.canSwitch());
-    assert(panel.resume(send, mask) == 1 && on == 3 && !masked && panel.canSwitch());
-    assert(panel.resume(send, mask) == 0 && on == 3 && !masked);
+    assert(panel.suspend(send, mask) == 0 && off == 1 && !panel.needsWakeRetry());
+    assert(panel.resume(send, mask, start) == 5 && on == 1 && !masked && !panel.canSwitch());
+    assert(panel.needsWakeRetry());
+    assert(panel.resume(send, mask, start) == 1 && on == 2 && !masked && panel.canSwitch());
+    assert(panel.resume(send, mask, start) == 0 && on == 2 && !masked && starts == 2);
     auto ok = [](unsigned) { return 1u; };
     assert(panel.suspend(ok, mask) == 1 && !panel.canSwitch());
-    assert(panel.resume(ok, mask) == 1 && panel.canSwitch());
+    assert(panel.resume(ok, mask, [] { return false; }) == 1 && panel.needsWakeRetry());
+    assert(!panel.canSwitch() && !masked);
+    assert(panel.suspend(ok, mask) == 1 && !panel.needsWakeRetry());
+    starts = 0;
+    assert(panel.resume(ok, mask, [&] { return ++starts == 2; }) == 1);
+    assert(panel.canSwitch() && !masked && starts == 2);
 }
 
 int main()

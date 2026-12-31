@@ -55,7 +55,8 @@ extern "C" void tb710fu_cdc_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_cdc_sleep_resume(void) __attribute__((weak_import));
 extern "C" uint32_t tb710fu_cdc_usb_session(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_suspend(void) __attribute__((weak_import));
-extern "C" void tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
+extern "C" bool tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
+extern "C" bool tb710fu_gop_retry_on_power(bool *ready) __attribute__((weak_import));
 extern "C" void tb710fu_cpu_sleep_prepare(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpu_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_a750_sleep_prepare(void) __attribute__((weak_import));
@@ -4195,6 +4196,12 @@ const armcpu_sleep_board gStandbyBoard = {
     prepareStandby, checkStandbyPower, restoreStandby, nullptr, 0, nullptr, 0
 };
 
+static bool standbyCoverClosed()
+{
+    if (gCoverPin.va) return (tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u;
+    return __atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE) == 1;
+}
+
 IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *, vm_size_t)
 {
     auto *root = ::IOService::getPMRootDomain();
@@ -4253,7 +4260,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         torchResume();
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
-        if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
+        const bool ready = !tb710fu_gop_sleep_resume || tb710fu_gop_sleep_resume();
         __atomic_store_n(&gPogoLedResyncPending, 1u, __ATOMIC_RELEASE);
         if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_audio_sleep_resume) tb710fu_audio_sleep_resume();
@@ -4273,10 +4280,8 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
                     st.entries, st.last_reason, st.last_intid, power ? 1u : 0u, cover ? 1u : 0u,
                     st.ticks, (unsigned long long)asleepMs, st.spurious, st.masked,
                     st.cpu_off_failures);
-        const bool coverClosedNow = (gCoverPin.va != 0u) &&
-                                    ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
-        if ((power || cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow && root) {
-            (void)tb710fu_backlight_power(true);
+        if ((power || cover || st.last_reason == ArmcpuWakeSource) && !standbyCoverClosed() && root) {
+            if (ready) (void)tb710fu_backlight_power(true);
             root->requestUserActive(gKeysDevice, cover ? "HallCover" : "PowerButton");
         }
     }
@@ -4389,23 +4394,21 @@ void keys_loop(void)
             const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) != 0u;
             const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE) != 0u;
             const auto &st = armcpu_sleep_stats;
-            const bool coverClosedNow = (gCoverPin.va != 0u) &&
-                                        ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
-            if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
+            const bool ready = !tb710fu_gop_sleep_resume || tb710fu_gop_sleep_resume();
             if ((power || cover || st.last_reason == ArmcpuWakeSource ||
                  st.last_reason == ArmcpuWakeTimer || st.last_reason == ArmcpuWakePowerdown) &&
-                !coverClosedNow) {
+                !standbyCoverClosed()) {
                 const char *reason = cover ? "HallCover" : (power ? "PowerButton" : "DeepWake");
-                TB710FU_LOG("standby: resume wake (%s, reason=%u) -> UserActive + backlight ON\n",
-                            reason, st.last_reason);
+                TB710FU_LOG("standby: resume wake (%s, reason=%u) -> UserActive panel_ready=%u\n",
+                            reason, st.last_reason, ready ? 1u : 0u);
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     root->requestUserActive(gKeysDevice, reason);
                 }
-                (void)tb710fu_backlight_power(true);
+                if (ready) (void)tb710fu_backlight_power(true);
                 if (cover) __atomic_add_fetch(&gCoverOpens, 1u, __ATOMIC_RELAXED);
                 else __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
-                wakePromoteReason = reason;
-                wakePromoteRetryNs = now + 200000000ull;
+                wakePromoteReason = ready ? reason : nullptr;
+                wakePromoteRetryNs = ready ? now + 200000000ull : 0u;
             }
             kbd_set_sleeping(false);
             tb710fu_pen_dock_suspend(0);
@@ -4432,9 +4435,7 @@ void keys_loop(void)
             wakePromoteRetryNs = 0u;
             const char *reason = wakePromoteReason ? wakePromoteReason : "PowerButton";
             wakePromoteReason = nullptr;
-            const bool coverClosedNow = (gCoverPin.va != 0u) &&
-                                        ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
-            if (!coverClosedNow) {
+            if (!standbyCoverClosed()) {
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     root->requestUserActive(gKeysDevice, reason);
                 }
@@ -4499,14 +4500,19 @@ void keys_loop(void)
                 sysSleepDeadlineNs = 0u;
                 wakePromoteRetryNs = 0u;
                 wakePromoteReason = nullptr;
-                if (tb710fu_backlight_is_off()) {
+                bool ready = true;
+                const bool closed = standbyCoverClosed();
+                const bool retry = !closed && tb710fu_gop_retry_on_power && tb710fu_gop_retry_on_power(&ready);
+                if (retry || tb710fu_backlight_is_off()) {
                     pwrSwallowed = true;
-                    TB710FU_LOG("keys: power down (asleep) -> wake + backlight ON\n");
-                    (void)tb710fu_backlight_power(true);
-                    if (auto *root = ::IOService::getPMRootDomain()) {
-                        root->requestUserActive(gKeysDevice, "PowerButton");
+                    pwrDownNs = holdUntilNs = 0;
+                    if (ready && !closed && (!retry || !standbyCoverClosed())) {
+                        (void)tb710fu_backlight_power(true);
+                        if (auto *root = ::IOService::getPMRootDomain()) {
+                            root->requestUserActive(gKeysDevice, "PowerButton");
+                        }
+                        __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
                     }
-                    __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
                 } else {
                     pwrSwallowed = false;
                     pwrDownNs = now;
