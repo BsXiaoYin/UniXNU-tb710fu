@@ -598,6 +598,7 @@ public:
             case 0x09:
                 if (s->wValue > 1u) { status = kIOReturnUnsupported; break; }
                 cfgVal[camIdx] = uint8_t(s->wValue);
+                printf("TB710FU UVC: SET_CONFIGURATION cam=%u val=%u\n", camIdx, (unsigned)s->wValue);
                 pauseCamera(camIdx, tb710fu_uvc::kDeconfigured, !cfgVal[camIdx]);
                 break;
             case 0x08: resp[0] = cfgVal[camIdx]; respLen = 1; break;
@@ -713,6 +714,9 @@ public:
         bool needStartThread = false;
         IOLockLock(qLock);
         if (queue.paused[camIdx] || devices.byCam[camIdx] != dev) {
+            printf("TB710FU UVC: NotReady cam=%u ep=0x%02x bulk=%d paused=0x%x byCam=%p dev=%p cfg=%u\n",
+                   camIdx, (unsigned)epAddr, isBulk ? 1 : 0, (unsigned)queue.paused[camIdx],
+                   (void *)devices.byCam[camIdx], (void *)dev, (unsigned)cfgVal[camIdx]);
             IOLockUnlock(qLock);
             return kIOReturnNotReady;
         }
@@ -795,6 +799,9 @@ public:
             for (uint32_t i = 0; i < kTbCamCount; ++i)
                 if (cam == kTbCamCount || i == cam) queue.pause(i, reason, on);
         }
+        printf("TB710FU UVC: pause req cam=%u reason=0x%x on=%d owner=%p pipe=%p paused0=0x%x paused1=0x%x\n",
+               cam, (unsigned)reason, on ? 1 : 0, owner, pipe,
+               (unsigned)queue.paused[0], (unsigned)queue.paused[1]);
         const size_t n = on ? queue.abort(pipe, cam, kIOReturnAborted, aborted) : 0u;
         if (on && queue.running) IOLockWakeup(qLock, &queue, true);
         IOLockUnlock(qLock);
