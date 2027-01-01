@@ -1326,7 +1326,8 @@ void btWorker(void *, wait_result_t)
             if (gVscShim.le.path == Tb710fuBtExtended::Unselected)
                 gVscShim.le.requested = __atomic_load_n(&qbt_le_compat,__ATOMIC_RELAXED) == 1;
             for (unsigned frames = 0; frames < 8u && !duringTx.len; ++frames) {
-                const int action = gVscShim.pullFrame(takeShimTx);
+                const int action = gVscShim.pullFrame(takeShimTx,
+                    __atomic_load_n(&qbt_sco_block, __ATOMIC_RELAXED) == 1);
                 if (action == 2) {
                     gVscShim.drainRx(deliverShimRx);
                     busy = true;
@@ -1356,7 +1357,7 @@ void btWorker(void *, wait_result_t)
                         btprintf("h4 tx incomplete expected=%u result=%d\n", (unsigned)gVscShim.txHave, wrc);
                         reportedShortWrite = true;
                     }
-                    gVscShim.consumeForwarded(written);
+                    gVscShim.consumeForwarded(written, duringTx.len);
                     // Publish the submitted command before parsing a fast
                     // reply. Only now may an IBS byte trigger its own TX.
                     while (duringTx.len && processUartRx(true)) {}
@@ -1370,6 +1371,10 @@ void btWorker(void *, wait_result_t)
             if (gVscShim.flushDeferredRx()) busy = true;
             if (gVscShim.tickPhyTimeouts(nowNs())) busy = true;
             gVscShim.drainRx(deliverShimRx);
+        }
+        if (gVscShim.scoDirty) {
+            qbt_transport_sco_report(&gVscShim.sco);
+            gVscShim.scoDirty = false;
         }
         if (gVscShim.le.dirty) {
             auto &l = gVscShim.le;
