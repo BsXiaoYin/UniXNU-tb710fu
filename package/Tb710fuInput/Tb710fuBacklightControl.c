@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <sys/param.h>
 #include <sys/errno.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
 
 #include "Tb710fuBacklightControl.h"
@@ -35,6 +36,20 @@ static int panel_brightness_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_brightness,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, panel_brightness_sysctl, "I", "TB710FU panel brightness in percent");
+
+static int lock_display_sysctl SYSCTL_HANDLER_ARGS
+{
+    int state = tb710fu_lock_display_state();
+    int err = sysctl_handle_int(oidp, &state, 0, req);
+    if (err || !req->newptr) return err;
+    return tb710fu_lock_display_request(state, proc_selfpid());
+}
+
+/* A console process may request a bounded transition. Only that process
+ * may finish it, including after loginwindow takes the console. */
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lock_display,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, lock_display_sysctl, "I", "TB710FU lock transition (ticket << 2 | 0 release, 1 next wake, 2 now)");
 
 static int auto_brightness_sysctl SYSCTL_HANDLER_ARGS
 {

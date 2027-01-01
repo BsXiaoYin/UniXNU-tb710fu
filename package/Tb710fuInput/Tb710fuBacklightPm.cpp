@@ -569,7 +569,7 @@ bool panel_level_supported()
 
 enum BlOp { kOpProbe, kOpPowerOff, kOpPowerOn, kOpSetLevel, kOpPanelLevel };
 
-int run_backlight_op(BlOp op, uint32_t reqLevel)
+int physical_backlight_op(BlOp op, uint32_t reqLevel, bool requireBoth = false)
 {
     BlRegion wrapper{}, branches{};
     if (!map_bl_region(TB710FU_GCC_WRAP1_CBCR_BASE, 0x1000u, wrapper) ||
@@ -714,6 +714,7 @@ int run_backlight_op(BlOp op, uint32_t reqLevel)
     if (op == kOpPowerOn && acted == 2u) gBlPanelLevelUncertain = false;
     if (op == kOpProbe && found == 0u) result = -19;
     if (op != kOpProbe && op != kOpPanelLevel && acted == 0u) result = -5;
+    if (requireBoth && acted != 2u) result = -5;
 
     /* Never unvote shared TB710FU_GCC_WRAP1_COMMON: SE4 touch and SE7 pogo
      * share the same QUP1 wrapper clock bits without a refcount, and clearing
@@ -726,6 +727,153 @@ int run_backlight_op(BlOp op, uint32_t reqLevel)
     unmap_bl_region(wrapper);
     unmap_bl_region(branches);
     return result;
+}
+
+// All transition state and both SY7758s share gBlLock. Display power,
+// scanout, touch, pen and the PM ticket continue in their usual order. Only
+// the LEDs wait for the console change. No timer runs during sleep entry.
+enum LockDisplayStage { kResting, kNextWake, kCovered, kRestoring };
+struct LockDisplay {
+    thread_call_t watchdog;
+    uint64_t until;
+    uint64_t cooldown;
+    int owner;
+    int ticket;
+    LockDisplayStage stage;
+    unsigned retries;
+};
+LockDisplay gLockDisplay{};
+
+static uint64_t lockDeadline(unsigned ms)
+{
+    uint64_t when;
+    clock_interval_to_deadline(ms, kMillisecondScale, &when);
+    return when;
+}
+
+static void forgetLockDisplay()
+{
+    gLockDisplay.stage = kResting;
+    gLockDisplay.until = 0;
+    gLockDisplay.owner = 0;
+    gLockDisplay.ticket = 0;
+    gLockDisplay.retries = 0;
+}
+
+static void armLockTimer(LockDisplayStage stage, unsigned ms)
+{
+    gLockDisplay.stage = stage;
+    gLockDisplay.until = lockDeadline(ms);
+    thread_call_enter1_delayed(gLockDisplay.watchdog,
+        reinterpret_cast<thread_call_param_t>(gLockDisplay.until), gLockDisplay.until);
+}
+
+static int revealLockDisplay()
+{
+    // Never relight an off panel, including a second sleep racing a timer.
+    if (gLockDisplay.stage < kCovered || tb710fu_backlight_is_off()) {
+        forgetLockDisplay();
+        return 0;
+    }
+    const int rc = physical_backlight_op(kOpPowerOn, 0, true);
+    if (rc && gLockDisplay.retries < 3) {
+        armLockTimer(kRestoring, 100u << gLockDisplay.retries++);
+    } else {
+        if (rc) {
+            // Future real display operations must not be suppressed.
+            gBlPanelLevelUncertain = true;
+            BL_LOG("lock display restore failed on dual backlight rc=%d\n", rc);
+        }
+        forgetLockDisplay();
+    }
+    return rc ? EIO : 0;
+}
+
+static void lockDisplayTimeout(thread_call_param_t, thread_call_param_t deadline)
+{
+    IOLockLock(gBlLock);
+    // An already dispatched timeout may belong to an earlier transition.
+    // A new cover has its own deadline. An arm alone never touches LEDs.
+    if (gLockDisplay.stage >= kCovered &&
+        reinterpret_cast<uintptr_t>(deadline) == gLockDisplay.until &&
+        mach_absolute_time() >= gLockDisplay.until) {
+        if (gLockDisplay.stage == kCovered) {
+            gLockDisplay.cooldown = lockDeadline(5000);
+            BL_LOG("lock display timeout, restoring backlight\n");
+        }
+        (void)revealLockDisplay();
+    }
+    IOLockUnlock(gBlLock);
+}
+
+static void expireLockArm()
+{
+    if (gLockDisplay.stage == kNextWake && mach_absolute_time() >= gLockDisplay.until)
+        forgetLockDisplay();
+}
+
+static int requestLockDisplayLocked(int command, int pid, int ticket)
+{
+    expireLockArm();
+    if (gLockDisplay.owner && (gLockDisplay.owner != pid || gLockDisplay.ticket != ticket))
+        return EBUSY;
+    if (gLockDisplay.stage == kRestoring) return EBUSY;
+    if (command == 0) return revealLockDisplay();
+    if (mach_absolute_time() < gLockDisplay.cooldown) return EBUSY;
+    if (gLockDisplay.stage == kCovered) return command == 2 ? 0 : EBUSY;
+    if (!panel_level_supported() || gBlPanelLevelUncertain) return ENXIO;
+    if (!gLockDisplay.watchdog) {
+        gLockDisplay.watchdog = thread_call_allocate_with_options(lockDisplayTimeout, nullptr,
+            THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+        if (!gLockDisplay.watchdog) return ENOMEM;
+    }
+    gLockDisplay.owner = pid;
+    gLockDisplay.ticket = ticket;
+    if (command == 1 || tb710fu_backlight_is_off()) {
+        if (gLockDisplay.stage != kNextWake) {
+            gLockDisplay.stage = kNextWake;
+            gLockDisplay.until = lockDeadline(45000);
+        }
+        return 0;
+    }
+    armLockTimer(kCovered, 4500);
+    if (physical_backlight_op(kOpPowerOff, 0, true)) {
+        // Even a failed transaction may have extinguished one chip.
+        (void)revealLockDisplay();
+        return EIO;
+    }
+    return 0;
+}
+
+static int run_backlight_op(BlOp op, uint32_t level)
+{
+    expireLockArm();
+    const bool litRequest = op == kOpPowerOn || (op == kOpSetLevel && level);
+    const bool offRequest = op == kOpPowerOff || (op == kOpSetLevel && !level);
+    if (litRequest && tb710fu_backlight_is_off() && gLockDisplay.stage == kNextWake) {
+        if (panel_level_supported() && !gBlPanelLevelUncertain &&
+            !gEngines[0].curLevel && !gEngines[1].curLevel) {
+            armLockTimer(kCovered, 4500);
+        } else {
+            forgetLockDisplay();
+        }
+    }
+    if (gLockDisplay.stage >= kCovered && !offRequest && op != kOpProbe) {
+        // Cache the latest native, auto, manual or CDC level while both
+        // chips are off. A reveal uses these levels, never a stale snapshot.
+        if (level) {
+            for (auto &engine : gEngines) engine.savedLevel = tb710fu_backlight_clamp(level);
+        }
+        return 0;
+    }
+    if (offRequest && gLockDisplay.stage == kCovered) {
+        // The pair is already physically off. Consume the real power edge.
+        forgetLockDisplay();
+        return 0;
+    }
+    const int rc = physical_backlight_op(op, level);
+    if (offRequest && gLockDisplay.stage == kRestoring && !rc) forgetLockDisplay();
+    return rc;
 }
 
 int set_panel_level_locked(uint32_t level)
@@ -819,6 +967,31 @@ void apply_native_brightness(thread_call_param_t, thread_call_param_t)
 }
 
 } /* namespace */
+
+extern "C" int tb710fu_lock_display_state(void)
+{
+    IOLock *lock = ensure_bl_lock();
+    if (!lock) return -1;
+    IOLockLock(lock);
+    expireLockArm();
+    int state = gLockDisplay.stage;
+    IOLockUnlock(lock);
+    return state;
+}
+
+extern "C" int tb710fu_lock_display_request(int value, int pid)
+{
+    const int command = value & 3;
+    if (pid <= 0 || value < 4 || command > 2) return EINVAL;
+    if (command && IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeConsoleUser)
+                       != kIOReturnSuccess) return EPERM;
+    IOLock *lock = ensure_bl_lock();
+    if (!lock) return ENOMEM;
+    IOLockLock(lock);
+    const int rc = requestLockDisplayLocked(command, pid, value >> 2);
+    IOLockUnlock(lock);
+    return rc;
+}
 
 extern "C" void tb710fu_pen_dock_init(void)
 {
@@ -933,7 +1106,8 @@ static void notifyPanelChange()
     if (tb710fu_sensors_panel_changed) tb710fu_sensors_panel_changed();
 }
 
-// Under the backlight lock. Count successful hardware transitions only.
+// Under the backlight lock. Count display PM edges. A temporary LED hold
+// has no PM edge and must not affect the sleep/pen generation.
 // Mach uptime excludes platform sleep. No timer, display query or I2C read.
 static uint64_t gBlDarkStart, gBlDarkTotal;
 static uint32_t gBlFailures;
@@ -997,9 +1171,8 @@ static bool changeBacklightPower(bool on, uint32_t *ticket)
         IOLockUnlock(lock);
         return false;
     }
-    /* Physical SY7758 LEDs extinguish immediately on kOpPowerOff, so keep the
-     * last rendered GOP scanout intact instead of painting 25.6 MiB solid black;
-     * waking then shows the frame immediately without a lit-black flash. */
+    /* Preserve the GOP scanout. With an armed lock transition the SY7758s
+     * remain dark while WindowServer prepares the new session. */
     // A delayed successful relight must not end the next sleep request.
     const uint64_t penToken = on ? tb710fu_pen_sleep_token() : 0;
     gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
