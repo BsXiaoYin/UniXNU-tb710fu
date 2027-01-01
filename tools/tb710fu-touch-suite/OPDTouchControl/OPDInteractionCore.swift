@@ -901,10 +901,42 @@ struct OPDLoginStatus: Equatable {
     }
 }
 
+// AppKit can deliver the ordinary system wake after the lock and display
+// notifications. The board exposes independent counts for the actual platform
+// restore and the final IOPM power callback, including cancelled transitions.
+struct OPDStandbyEdge: Equatable {
+    let lit: Bool
+    let entries, restores, powered: UInt32
+
+    init?(_ status: String) {
+        let fields = status.split(separator: " ")
+        guard fields.first == "v=1" else { return nil }
+        func counter(_ name: String) -> UInt32? {
+            let matches = fields.filter { $0.hasPrefix(name + "=") }
+            guard matches.count == 1 else { return nil }
+            return UInt32(matches[0].dropFirst(name.count + 1))
+        }
+        guard counter("v") == 1, counter("ready") == 1, counter("setup_err") == 0,
+              let off = counter("off"), off <= 1,
+              let e = counter("entries"), let r = counter("restores"),
+              let p = counter("powered") else { return nil }
+        lit = off == 0
+        entries = e
+        restores = r
+        powered = p
+    }
+
+    func resumed(after old: Self) -> Bool {
+        lit && entries == old.entries &+ 1 && restores == old.restores &+ 1 &&
+            powered == old.powered &+ 1
+    }
+}
+
 // A switch to loginwindow while powerd parks the display can cancel sleep.
 // Only a matching system resume plus a visible panel ends this hold.
 struct OPDSleepLockCycle {
     private var announced: TimeInterval?
+    private var beforeSleep: OPDStandbyEdge?
     private var eligible = false
     private var displayWake = false
     private var nativeRequested = false
@@ -923,10 +955,11 @@ struct OPDSleepLockCycle {
         return now >= start && now - start < 60
     }
 
-    mutating func announce(now: TimeInterval, eligible: Bool) -> Bool {
+    mutating func announce(now: TimeInterval, eligible: Bool, board: OPDStandbyEdge? = nil) -> Bool {
         guard !holdsSwitch(now: now) || resumed else { return false }
         generation &+= 1
         self.eligible = eligible
+        beforeSleep = eligible ? board : nil
         nativeRequested = false
         resumed = false
         displayWake = false
@@ -938,6 +971,23 @@ struct OPDSleepLockCycle {
         guard holdsSwitch(now: now), !resumed else { return nil }
         resumed = true
         return generation
+    }
+
+    var pendingBoardWake: UInt64? {
+        beforeSleep != nil && !resumed ? generation : nil
+    }
+
+    func poweredResume(_ board: OPDStandbyEdge?) -> Bool {
+        guard let beforeSleep, let board else { return false }
+        return board.resumed(after: beforeSleep)
+    }
+
+    // A hint must not consume a real didWake on a dark wake, a cancelled
+    // sleep, a different cycle, or when the confirmed lock has gone away.
+    mutating func boardWake(_ ticket: UInt64, now: TimeInterval, board: OPDStandbyEdge?,
+                            covered: Bool, ownerLocked: Bool) -> UInt64? {
+        guard pendingBoardWake == ticket, covered, ownerLocked, poweredResume(board) else { return nil }
+        return systemWake(now: now)
     }
 
     mutating func displayChanged(lit: Bool) { displayWake = lit }
@@ -957,14 +1007,19 @@ struct OPDSleepLockCycle {
 
     mutating func decide(_ ticket: UInt64, now: TimeInterval, panelLit: Bool?, visible: Bool,
                          owner: Bool, locked: Bool, immediate: Bool?, switching: Bool,
-                         settled: Bool, directReady: Bool = false) -> Decision {
+                         settled: Bool, directReady: Bool = false,
+                         coveredResume: OPDStandbyEdge? = nil) -> Decision {
         guard ticket == generation, resumed, holdsSwitch(now: now) else { return .ignore }
         // The LCD may still be physically dark while CG reports an active screen.
         guard (panelLit ?? displayWake), visible else { return .wait }
         // loginwindow can briefly report a lock which disappears on full wake.
         // Never redirect that transient lock. A visible unlocked session with
         // an explicit immediate requirement can be locked straight away.
-        if locked && !settled { return .wait }
+        // The console has to lock either way if the policy is still immediate
+        // and the same covered platform sleep completed. Do not spend two
+        // main-queue turns settling a lock already required on that wake.
+        if locked && !settled && !(owner && !switching && directReady && panelLit == true &&
+            immediate == true && poweredResume(coveredResume)) { return .wait }
         defer { end() }
         guard owner, !switching else { return .finish }
         if locked { return .locked }
@@ -985,6 +1040,7 @@ struct OPDSleepLockCycle {
 
     mutating func end() {
         announced = nil
+        beforeSleep = nil
         eligible = false
         resumed = false
         displayWake = false

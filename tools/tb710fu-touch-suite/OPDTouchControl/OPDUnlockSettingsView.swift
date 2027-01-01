@@ -32,24 +32,30 @@ enum OPDNativeSleepPolicy {
         return OPDSleepLockCycle.immediate(values["GracePeriod"])
     }
 
-    static func personalConsole() -> Bool {
+    static func console() -> (owner: Bool, locked: Bool) {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
-              let uid = session[kCGSessionUserIDKey as String] as? NSNumber else { return false }
-        return session[kCGSessionOnConsoleKey as String] as? Bool == true &&
-               session[kCGSessionLoginDoneKey as String] as? Bool == true &&
-               geteuid() != 0 && uid.uint32Value == geteuid()
+              let uid = session[kCGSessionUserIDKey as String] as? NSNumber else { return (false, false) }
+        let owner = session[kCGSessionOnConsoleKey as String] as? Bool == true &&
+                    session[kCGSessionLoginDoneKey as String] as? Bool == true &&
+                    geteuid() != 0 && uid.uint32Value == geteuid()
+        return (owner, session["CGSSessionScreenIsLocked"] as? Bool == true)
     }
 
-    static func panelLit() -> Bool? {
+    static func personalConsole() -> Bool { console().owner }
+
+    private static func standbyStatus() -> String? {
         var bytes = [CChar](repeating: 0, count: 512)
         var length = bytes.count
         let rc = bytes.withUnsafeMutableBufferPointer { ptr in
             sysctlbyname("kern.tb710fu_standby_status", ptr.baseAddress, &length, nil, 0)
         }
-        guard rc == 0 else { return errno == ENOENT ? nil : false }
-        guard length > 0, length <= bytes.count, bytes[length - 1] == 0 else { return false }
-        return bytes.withUnsafeBufferPointer { String(cString: $0.baseAddress!).hasPrefix("v=1 off=0 ") }
+        guard rc == 0 else { return errno == ENOENT ? nil : "" }
+        guard length > 0, length <= bytes.count, bytes[length - 1] == 0 else { return "" }
+        return bytes.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
     }
+
+    static func panelLit() -> Bool? { standbyStatus()?.hasPrefix("v=1 off=0 ") }
+    static func board() -> OPDStandbyEdge? { standbyStatus().flatMap(OPDStandbyEdge.init) }
 
     static func locked() -> Bool {
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
@@ -107,14 +113,26 @@ private enum OPDLockDisplay {
     private static var active: OPDLockPresentation?
     private static var covered = false
     private static var unavailable = false
+    private static var activity: NSObjectProtocol?
+
+    static var phase: Int32 {
+        var state: Int32 = -1
+        var length = MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.tb710fu_lock_display", &state, &length, nil, 0) == 0,
+              length == MemoryLayout<Int32>.size else { return -1 }
+        return state
+    }
+
+    static var awaitingWake: Bool { active != nil && !covered && active?.switching == false }
 
     private static func send(_ cmd: OPDLockPresentation.Command,
                              _ item: OPDLockPresentation) -> Bool {
+        let before = phase
         var word = item.word(cmd)
         let rc = sysctlbyname("kern.tb710fu_lock_display", nil, nil, &word, MemoryLayout<Int32>.size)
         let error = rc == 0 ? 0 : errno
         if error == ENOENT { unavailable = true }
-        NSLog("OPD display command=%d result=%d", cmd.rawValue, error)
+        NSLog("OPD display command=%d result=%d before=%d", cmd.rawValue, error, before)
         return rc == 0
     }
 
@@ -138,18 +156,22 @@ private enum OPDLockDisplay {
     static func switching() {
         guard Thread.isMainThread, let item = active, !item.switching else { return }
         active?.beginSwitch()
+        // Keep this short off-console observation out of App Nap. This does
+        // not prevent idle sleep, and the display watchdog stays independent.
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep],
+                                                        reason: "Observe login window handoff")
         NSLog("OPD display waiting for console")
         observe(item.ticket, attempt: 0)
     }
 
     private static func observe(_ ticket: Int32, attempt: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 0.04 : 0.064)) {
             guard active?.ticket == ticket else { return }
             let session = CGSessionCopyCurrentDictionary() as? [String: Any]
             let console = session?[kCGSessionOnConsoleKey as String] as? Bool
             if active?.canReveal(now: ProcessInfo.processInfo.systemUptime, onConsole: console) == true {
                 finish(reason: "console")
-            } else if attempt >= 58 {
+            } else if attempt >= 73 {
                 finish(reason: "timeout")
             } else {
                 observe(ticket, attempt: attempt + 1)
@@ -161,6 +183,10 @@ private enum OPDLockDisplay {
         guard Thread.isMainThread, let item = active else { return }
         active = nil
         covered = false
+        if let running = activity {
+            ProcessInfo.processInfo.endActivity(running)
+            activity = nil
+        }
         NSLog("OPD display release reason=%@", reason)
         _ = send(.release, item)
     }
@@ -261,6 +287,7 @@ final class OPDUnlockDaemonClient {
     private static var pendingSwitchOnDisplayWake: Bool = false
     private static var pendingSwitchSource: String = "display_wake"
     private static var wakeRetryGeneration: UInt64 = 0
+    private static var wakeCheckGeneration: UInt64 = 0
 
     typealias SACVoidFn = @convention(c) () -> Void
     private static let loginFrameworkHandle: UnsafeMutableRawPointer? =
@@ -317,10 +344,12 @@ final class OPDUnlockDaemonClient {
     // During descent only remember eligibility. Even an explicit native lock
     // can cause user activity while the display and keyboard are powering down.
     static func noteSystemWillSleep() -> Bool {
-        let eligible = OPDNativeSleepPolicy.personalConsole() && !OPDNativeSleepPolicy.locked() &&
+        let session = OPDNativeSleepPolicy.console()
+        let eligible = session.owner && !session.locked &&
                        OPDNativeSleepPolicy.immediate() == true
+        let board = eligible ? OPDNativeSleepPolicy.board() : nil
         cacheLock.lock()
-        guard sleepCycle.announce(now: ProcessInfo.processInfo.systemUptime, eligible: eligible) else {
+        guard sleepCycle.announce(now: ProcessInfo.processInfo.systemUptime, eligible: eligible, board: board) else {
             cacheLock.unlock()
             return false
         }
@@ -333,24 +362,64 @@ final class OPDUnlockDaemonClient {
     static func noteSystemDidWake() {
         cacheLock.lock()
         let ticket = sleepCycle.systemWake(now: ProcessInfo.processInfo.systemUptime)
+        let current = sleepCycle.resumed ? sleepCycle.generation : nil
         cacheLock.unlock()
-        if let ticket { reconcileSystemWake(ticket, attempt: 0) }
+        NSLog("OPD wake system first=%d", ticket != nil ? 1 : 0)
+        if let current { beginWakeCheck(current) }
     }
 
-    private static func reconcileSystemWake(_ ticket: UInt64, attempt: Int) {
+    // Clock, screen and lock notifications are hints only. Require an actual
+    // platform sleep, completed power callback, covered panel and the same
+    // locked console. The usual visibility and curtain checks still apply.
+    private static func tryBoardWake(_ source: String, expected: UInt64? = nil) {
+        guard Thread.isMainThread, OPDLockDisplay.awaitingWake else { return }
         cacheLock.lock()
-        let active = ticket == sleepCycle.generation && sleepCycle.resumed
+        let pending = sleepCycle.pendingBoardWake
+        cacheLock.unlock()
+        guard let ticket = pending, expected == nil || expected == ticket,
+              canRequestDirectLock, let board = OPDNativeSleepPolicy.board(), board.lit,
+              OPDLockDisplay.phase == 2 else { return }
+        let session = OPDNativeSleepPolicy.console()
+        cacheLock.lock()
+        let wake = sleepCycle.boardWake(ticket, now: ProcessInfo.processInfo.systemUptime, board: board,
+            covered: !switchedForCurrentLock, ownerLocked: session.owner && session.locked)
+        cacheLock.unlock()
+        guard let wake else { return }
+        NSLog("OPD wake early source=%@", source)
+        OPDAudioIdleService.requestRelease()
+        beginWakeCheck(wake)
+    }
+
+    private static func beginWakeCheck(_ ticket: UInt64) {
+        cacheLock.lock()
+        wakeCheckGeneration &+= 1
+        let check = wakeCheckGeneration
+        cacheLock.unlock()
+        reconcileSystemWake(ticket, check: check, attempt: 0)
+    }
+
+    private static func reconcileSystemWake(_ ticket: UInt64, check: UInt64, attempt: Int) {
+        cacheLock.lock()
+        let active = ticket == sleepCycle.generation && sleepCycle.resumed && check == wakeCheckGeneration
         cacheLock.unlock()
         guard active else { return }
         let lit = OPDNativeSleepPolicy.panelLit()
         // A real, unobscured wake can use the same loginwindow entry as
         // the lock button. Never switch under the WindowServer sleep curtain.
         let visible = lit != false && !tabletDisplayIsAsleep() && !hasActiveSleepCurtainWindow()
-        let owner = lit != false && OPDNativeSleepPolicy.personalConsole()
-        let locked = owner && OPDNativeSleepPolicy.locked()
-        let immediate = owner && !locked ? OPDNativeSleepPolicy.immediate() : nil
+        let session = OPDNativeSleepPolicy.console()
+        let owner = lit != false && session.owner
+        let locked = owner && session.locked
         let ready = visible && lit == true && canRequestDirectLock
+        let phase = attempt < 2 ? OPDLockDisplay.phase : -1
+        if attempt == 0 {
+            NSLog("OPD wake check visible=%d locked=%d phase=%d", visible ? 1 : 0, locked ? 1 : 0, phase)
+        }
+        let board = locked && ready && phase == 2 && OPDLockDisplay.awaitingWake
+            ? OPDNativeSleepPolicy.board() : nil
+        let immediate = owner && (!locked || board != nil) ? OPDNativeSleepPolicy.immediate() : nil
         cacheLock.lock()
+        guard check == wakeCheckGeneration else { cacheLock.unlock(); return }
         // Do not wait for OPD readiness to protect a zero-grace console.
         let start = sleepCycle.takeNativeRequest(ticket, now: ProcessInfo.processInfo.systemUptime,
             panelLit: lit, owner: owner, locked: locked, immediate: immediate,
@@ -362,9 +431,11 @@ final class OPDUnlockDaemonClient {
         }
         let confirmed = locked || (start && OPDNativeSleepPolicy.locked())
         cacheLock.lock()
+        guard check == wakeCheckGeneration else { cacheLock.unlock(); return }
         let result = sleepCycle.decide(ticket, now: ProcessInfo.processInfo.systemUptime,
             panelLit: lit, visible: visible, owner: owner, locked: confirmed, immediate: immediate,
-            switching: switchedForCurrentLock, settled: attempt >= 2, directReady: ready)
+            switching: switchedForCurrentLock, settled: attempt >= 2, directReady: ready,
+            coveredResume: board)
         let handoff = sleepCycle.generation
         if result != .ignore && result != .wait {
             displayIsAsleep = false
@@ -382,7 +453,7 @@ final class OPDUnlockDaemonClient {
             if attempt < 15 {
                 let pause = [0.016, 0.032, 0.064, 0.096]
                 DispatchQueue.main.asyncAfter(deadline: .now() + (attempt < pause.count ? pause[attempt] : 0.15)) {
-                    reconcileSystemWake(ticket, attempt: attempt + 1)
+                    reconcileSystemWake(ticket, check: check, attempt: attempt + 1)
                 }
             }
         case .lock:
@@ -391,8 +462,14 @@ final class OPDUnlockDaemonClient {
         case .direct:
             performLoginWindowSwitch(source: "system_wake", direct: true, wake: handoff)
         case .locked:
-            NSLog("OPD sleep resume confirmed lock")
-            switchToLoginWindowIfAuthDBEnabled(source: "system_wake")
+            NSLog("OPD sleep resume confirmed lock attempt=%d", attempt)
+            // The same pass has just checked the curtain and console. Keep
+            // the final check after audio drain, without a third window scan.
+            if ready && getCachedAuthDBEnabled() == true {
+                performLoginWindowSwitch(source: "system_wake", confirmedWake: true)
+            } else {
+                switchToLoginWindowIfAuthDBEnabled(source: "system_wake")
+            }
         }
     }
 
@@ -415,13 +492,15 @@ final class OPDUnlockDaemonClient {
     }
 
     static func noteDisplayDidWake() {
+        NSLog("OPD wake display")
         cacheLock.lock()
         displayIsAsleep = false
         sleepCycle.displayChanged(lit: true)
         if sleepCycle.holdsSwitch(now: ProcessInfo.processInfo.systemUptime) {
             let ticket = sleepCycle.resumed ? sleepCycle.generation : nil
             cacheLock.unlock()
-            if let ticket { reconcileSystemWake(ticket, attempt: 0) }
+            if let ticket { beginWakeCheck(ticket) }
+            else { tryBoardWake("display") }
             return
         }
         // Sleep can interrupt both the distributed notification and secure
@@ -534,11 +613,22 @@ final class OPDUnlockDaemonClient {
 
     static func armDisplayForSleep() {
         OPDLockDisplay.prepare(sleep: true)
+        guard OPDLockDisplay.awaitingWake else { return }
+        cacheLock.lock()
+        let ticket = sleepCycle.pendingBoardWake
+        cacheLock.unlock()
+        guard let ticket else { return }
+        // A normal dispatch wall deadline can already be due on a long
+        // resume. No power assertion, wake alarm or periodic sleep polling.
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + 20) {
+            tryBoardWake("clock", expected: ticket)
+        }
     }
 
     // The distributed message can precede the actual lock flag. Never
     // darken a desktop on the basis of an unverified notification.
     static func coverConfirmedLock(registry: Bool = false) {
+        tryBoardWake(registry ? "registry" : "locked")
         guard canRequestDirectLock else { return }
         cacheLock.lock()
         let skip = switchedForCurrentLock || displayIsAsleep ||
@@ -624,13 +714,14 @@ final class OPDUnlockDaemonClient {
                                   immediate: grace, ready: clear && cachedAuthDBEnabled == true)
     }
 
-    private static func performLoginWindowSwitch(source: String, direct: Bool = false, wake: UInt64? = nil) {
+    private static func performLoginWindowSwitch(source: String, direct: Bool = false,
+                                                 wake: UInt64? = nil, confirmedWake: Bool = false) {
         guard let switchToLogin = sacSwitchToLoginWindowFn, tryAcquireLockSwitchLatch() else { return }
         // Also cover a lock first confirmed by a retry or the focus watcher.
-        if !direct && OPDNativeSleepPolicy.personalConsole() && OPDNativeSleepPolicy.locked() {
+        if !direct && (confirmedWake || (OPDNativeSleepPolicy.personalConsole() && OPDNativeSleepPolicy.locked())) {
             OPDLockDisplay.prepare(sleep: false)
         }
-        OPDKeySoundAudioCore.suspendAllSync(timeout: wake == nil ? 0.1 : 0.025)
+        OPDKeySoundAudioCore.suspendAllSync(timeout: wake == nil && !confirmedWake ? 0.1 : 0.025)
         if let wake {
             let action = wakeHandoff(wake, allowSwitch: true)
             guard action == .switchUser else {
@@ -659,8 +750,10 @@ final class OPDUnlockDaemonClient {
             return
         }
         // A queued unlock or a new curtain can arrive during audio drain.
-        guard OPDNativeSleepPolicy.personalConsole(), !displayIsObscured(),
-              direct || OPDNativeSleepPolicy.locked() else {
+        let clear = !displayIsObscured()
+        let current = OPDNativeSleepPolicy.console()
+        guard current.owner, clear, direct || current.locked,
+              !confirmedWake || getCachedAuthDBEnabled() == true else {
             cacheLock.lock()
             switchedForCurrentLock = false
             cacheLock.unlock()

@@ -57,6 +57,53 @@ struct InteractionCoreSwiftTest {
         print("PASS: interaction_core_swift_test (9/9 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + multi-display + pen + lock/focus)")
     }
 
+    private static func testBoardWake() {
+        let prefix = "v=1 off=0 edges=10 ready=1 setup_err=0 "
+        let raw = prefix + "entries=2 restores=2 powered=3 phase=5 reason=1"
+        let before = OPDStandbyEdge(prefix + "entries=1 restores=1 powered=2")!
+        let after = OPDStandbyEdge(raw)!
+        let dark = OPDStandbyEdge(raw.replacingOccurrences(of: "off=0", with: "off=1"))!
+        for bad in ["", prefix, raw + " powered=3", raw + " v=2",
+                    raw.replacingOccurrences(of: "ready=1", with: "ready=0"),
+                    raw.replacingOccurrences(of: "off=0", with: "off=2"),
+                    raw.replacingOccurrences(of: "powered=3", with: "powered=-1")] {
+            check(OPDStandbyEdge(bad) == nil, "ignore partial or incompatible status")
+        }
+        var cycle = OPDSleepLockCycle()
+        check(cycle.announce(now: 2, eligible: true, board: before), "armed from desktop")
+        let g = cycle.generation
+        func hint(_ board: OPDStandbyEdge?, _ token: UInt64, cover: Bool = true,
+                  owner: Bool = true, now: Double = 8) -> UInt64? {
+            cycle.boardWake(token, now: now, board: board, covered: cover, ownerLocked: owner)
+        }
+        for status in ["entries=1 restores=1 powered=3", "entries=2 restores=2 powered=2",
+                       "entries=2 restores=1 powered=3", "entries=3 restores=3 powered=4"] {
+            check(hint(OPDStandbyEdge(prefix + status), g) == nil, "cancelled, entering or missed wake")
+        }
+        check(hint(nil, g) == nil && hint(dark, g) == nil && hint(before, g) == nil,
+              "no early switch on missing data or dark wake")
+        check(hint(after, g, cover: false) == nil && hint(after, g, owner: false) == nil &&
+              hint(after, g &+ 1) == nil && hint(after, g, now: 65) == nil, "require live eligible cycle")
+        check(hint(after, g) == g && hint(after, g) == nil && cycle.systemWake(now: 9) == nil,
+              "single resume before AppKit callback")
+        func decide(_ stamp: OPDStandbyEdge?, visible: Bool = true, policy: Bool? = true) -> OPDSleepLockCycle.Decision {
+            cycle.decide(g, now: 9, panelLit: true, visible: visible, owner: true, locked: true,
+                         immediate: policy, switching: false, settled: false, directReady: true, coveredResume: stamp)
+        }
+        check(decide(nil) == .wait && decide(dark) == .wait && decide(after, visible: false) == .wait,
+              "keep curtain and visibility checks")
+        check(decide(after, policy: nil) == .wait && decide(after, policy: false) == .wait,
+              "changed or missing grace must settle")
+        check(decide(after) == .locked && decide(after) == .ignore, "do not queue two turns after a proven wake")
+        check(cycle.announce(now: 10, eligible: false, board: before) && cycle.pendingBoardWake == nil,
+              "never accelerate a delayed policy")
+        check(cycle.systemWake(now: 11) != nil, "normal didWake fallback")
+        cycle.end()
+        check(cycle.announce(now: 12, eligible: true, board: before) &&
+              hint(after, g, now: 13) == nil && cycle.systemWake(now: 13) != nil, "old deadline after unlock")
+        print("PASS board wake: physical restore, covered console, policy, cancellation and notification order")
+    }
+
     private static func testLockAndFocusScheduling() {
         let immediate = OPDSleepLockCycle.immediate
         check(immediate(NSNumber(value: 0)) == true, "explicit immediate requirement")
@@ -158,6 +205,8 @@ struct InteractionCoreSwiftTest {
         check(direct(locked: true) == .locked, "preserve confirmed lock path")
         check(direct(ready: false) == .lock, "missing OPD falls back to native")
         print("PASS direct OPD wake: single handoff, fallback, curtain, unlock, ownership and policy")
+
+        testBoardWake()
 
         var display = OPDLockPresentation(ticket: 0x1fffffff)
         check(display.word(.arm) == Int32.max - 2 && display.word(.cover) == Int32.max - 1 &&
