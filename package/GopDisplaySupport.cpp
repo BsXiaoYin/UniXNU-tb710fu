@@ -2637,6 +2637,7 @@ extern "C" void tb710fu_panel_flip_leave(void)
 // Not a system sleep: INTF0 still needs the shared TOP0 interrupt. Keep
 // the DSI hosts powered and freeze their flips until the DP owner has put
 // the original LM, DSC and CTL shadow registers back.
+static volatile uint32_t gSleepPanelOff = 0u;
 static bool gLentToDp;
 extern "C" bool tb710fu_gop_lend_panel(bool acquire)
 {
@@ -2710,6 +2711,7 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
             __atomic_add_fetch(&gScanoutStops, 1u, __ATOMIC_RELEASE);
         snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport),
                  "sus dcs28=%u sc=%u (%s)", rc, stopped ? 1u : 0u, gSleepScanoutReport);
+        __atomic_store_n(&gSleepPanelOff, 1u, __ATOMIC_RELEASE);
     }
     IOLockUnlock(lock);
 }
@@ -2736,6 +2738,7 @@ extern "C" bool tb710fu_gop_sleep_resume(void)
     if (!lock) return true; // No suspend could have run without the same lock.
     IOLockLock(lock);
     const bool ready = resumePanelLocked();
+    if (ready) __atomic_store_n(&gSleepPanelOff, 0u, __ATOMIC_RELEASE);
     IOLockUnlock(lock);
     return ready;
 }
