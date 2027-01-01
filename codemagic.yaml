@@ -37,7 +37,7 @@ workflows:
               with urllib.request.urlopen(req, timeout=20) as r:
                   print('token ok user=' + json.load(r).get('login', '?'))
           except Exception as e:
-              raise SystemExit('GITHUB_TOKEN invalid (%s). 有效 token sha256 应为 944ff4b107ec59e7c37e6a05ec40977002f2292bf8f7ac95bf9ea63dea482046；若不同，请到 Codemagic -> Environment variables 点开 GITHUB_TOKEN 那行的圆点，清空后粘贴新 token 并点 Update/Save。' % e)
+              raise SystemExit('GITHUB_TOKEN invalid (%s). 有效 token sha256 应为 7cab7a9f410482a8dbe4284854429b0f3378ba0be7cdb44ca3571efe6c6a0f91；若不同，请到 Codemagic -> Environment variables 点开 GITHUB_TOKEN 那行的圆点，清空后粘贴新 token 并点 Update/Save。' % e)
           PY
           echo "GITHUB_TOKEN=$TOKEN" >> "$CM_ENV"
           echo "GH_TOKEN=$TOKEN" >> "$CM_ENV"
