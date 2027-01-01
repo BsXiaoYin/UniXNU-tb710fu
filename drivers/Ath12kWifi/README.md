@@ -38,6 +38,11 @@ A saved peer can outlive the 30 s scan snapshot. Apple80211 reuses a cached
 list only while at least one result is still fresh. A cache miss follows
 normal scan admission, including the post-association and TX holdoffs.
 
+On a busy 5 GHz link with cached results, a wildcard menu scan can return
+the cache for up to 10 seconds. A quiet retry can scan sooner. If the next
+busy request arrives at least 20 seconds after that deadline, it starts a
+new hold. The driver leaves the cached results' timestamps unchanged.
+
 On TB710FU, a change in the applied country, radar mask or passive mask
 invalidates scan coverage, including an in-flight sweep. The wireless
 worker samples the applied wiphy rules after channel-table submissions.
