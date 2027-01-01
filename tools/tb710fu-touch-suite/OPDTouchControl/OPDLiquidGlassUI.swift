@@ -92,6 +92,7 @@ final class TouchControlStore: ObservableObject {
     var onToggleKeyboard: (() -> Void)?
     var onExternalKeyboardChanged: ((Bool) -> Void)?
     var onLockScreen: (() -> Void)?
+    var onPowerAction: ((OPDPanelPower) -> Void)?
     var onControlAction: ((String, String) -> Void)?
     var onBridgeStateSynced: (() -> Void)?
 
@@ -459,7 +460,6 @@ final class OPDGlassPanelController {
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private weak var anchorButton: NSStatusBarButton?
-    private var measuredHeight: CGFloat = 282
     private let onVisibilityChanged: (Bool) -> Void
 
     var isVisible: Bool { panel.isVisible }
@@ -470,7 +470,7 @@ final class OPDGlassPanelController {
          onDismiss: @escaping () -> Void,
          onVisibilityChanged: @escaping (Bool) -> Void) {
         self.onVisibilityChanged = onVisibilityChanged
-        let initRect = NSRect(x: 0, y: 0, width: 348, height: 282)
+        let initRect = NSRect(origin: .zero, size: OPDPanelLayout.defaultBounds)
         panel = KeyableGlassPanel(
             contentRect: initRect,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -484,13 +484,11 @@ final class OPDGlassPanelController {
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)) + 1)
         panel.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle]
 
-        var onHeight: ((CGFloat) -> Void)?
         let root = OPDPopoverView(
             store: store,
             telemetry: telemetry,
             onDismiss: onDismiss,
-            onOpenMainWindow: onOpenMainWindow,
-            onHeightChange: { h in onHeight?(h) }
+            onOpenMainWindow: onOpenMainWindow
         )
         hosting = NSHostingView(rootView: root)
         hosting.sizingOptions = []
@@ -498,16 +496,6 @@ final class OPDGlassPanelController {
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentView = hosting
 
-        onHeight = { [weak self] newH in
-            Task { @MainActor [weak self] in
-                guard let self, newH > 120 else { return }
-                let targetH = ceil(newH)
-                if abs(targetH - self.measuredHeight) >= 1 {
-                    self.measuredHeight = targetH
-                    self.relayout()
-                }
-            }
-        }
     }
 
     func show(relativeTo button: NSStatusBarButton?) {
@@ -525,10 +513,15 @@ final class OPDGlassPanelController {
         installDismissMonitors()
     }
 
-    func hide() {
+    func hide(immediate: Bool = false) {
         removeDismissMonitors()
         onVisibilityChanged(false)
         guard panel.isVisible else { return }
+        if immediate {
+            panel.orderOut(nil)
+            anchorButton?.highlight(false)
+            return
+        }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.12
             panel.animator().alphaValue = 0.0
@@ -541,20 +534,16 @@ final class OPDGlassPanelController {
     }
 
     private func relayout() {
-        let w: CGFloat = 348
         let scr = anchorButton?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
-        let maxH: CGFloat = scr.map { $0.visibleFrame.height - 16 } ?? 640
-        let h: CGFloat = min(max(measuredHeight, 220), maxH)
-
-        var x: CGFloat = 200
-        var y: CGFloat = 300
-        if let scr {
-            let vf = scr.visibleFrame
-            x = min(max(vf.maxX - w - 6, vf.minX + 6), vf.maxX - w - 6)
-            y = max(vf.maxY - h - 4, vf.minY + 10)
+        let visible = scr?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1024, height: 768)
+        let frame = OPDPanelLayout.frame(in: visible)
+        if hosting.rootView.availableSize != frame.size {
+            var root = hosting.rootView
+            root.availableSize = frame.size
+            hosting.rootView = root
         }
-        panel.setFrame(NSRect(x: round(x), y: round(y), width: w, height: h), display: true)
-        hosting.frame = NSRect(x: 0, y: 0, width: w, height: h)
+        panel.setFrame(frame, display: true)
+        hosting.frame = NSRect(origin: .zero, size: frame.size)
     }
 
     private func installDismissMonitors() {
@@ -800,6 +789,19 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             self?.panelController?.hide()
             self?.kbdController?.hide(animated: false, manual: false)
             OPDUnlockDaemonClient.triggerLockScreen()
+        }
+        store.onPowerAction = { [weak self] action in
+            guard let self, self.panelController?.isVisible == true,
+                  OPDNativeSleepPolicy.personalConsole(), !OPDNativeSleepPolicy.locked() else { return }
+            // No second button tap during the normal fade-out animation.
+            self.panelController?.hide(immediate: true)
+            if action == .lock {
+                self.store.onLockScreen?()
+                return
+            }
+            self.kbdController?.hide(animated: false, manual: false)
+            if action == .sleep { OPDUnlockDaemonClient.triggerPanelSleep() }
+            else { action.showSystemDialog() }
         }
         store.onExternalKeyboardChanged = { [weak self] connected in
             guard let self, let kbd = self.kbdController else { return }

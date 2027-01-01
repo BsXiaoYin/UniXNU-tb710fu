@@ -43,6 +43,17 @@ enum OPDNativeSleepPolicy {
 
     static func personalConsole() -> Bool { console().owner }
 
+    static func lockedUsers() -> [[String: Any]]? {
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        guard root != 0 else { return nil }
+        defer { IOObjectRelease(root) }
+        func value(_ key: String) -> Any? {
+            IORegistryEntryCreateCFProperty(root, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        }
+        guard value("IOConsoleLocked") as? Bool == true else { return nil }
+        return value("IOConsoleUsers") as? [[String: Any]]
+    }
+
     private static func standbyStatus() -> String? {
         var bytes = [CChar](repeating: 0, count: 512)
         var length = bytes.count
@@ -87,14 +98,7 @@ final class OPDConsoleDisplayObserver {
     }
 
     private static func changed() {
-        let root = IORegistryGetRootEntry(kIOMainPortDefault)
-        guard root != 0 else { return }
-        defer { IOObjectRelease(root) }
-        func value(_ key: String) -> Any? {
-            IORegistryEntryCreateCFProperty(root, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
-        }
-        guard value("IOConsoleLocked") as? Bool == true,
-              let rows = value("IOConsoleUsers") as? [[String: Any]],
+        guard let rows = OPDNativeSleepPolicy.lockedUsers(),
               OPDLockPresentation.lockedConsole(rows, uid: geteuid(), now: Date().timeIntervalSince1970)
         else { return }
         OPDUnlockDaemonClient.coverConfirmedLock(registry: true)
@@ -111,6 +115,7 @@ final class OPDConsoleDisplayObserver {
 // All lifecycle and loginwindow callbacks below run on the main queue.
 private enum OPDLockDisplay {
     private static var active: OPDLockPresentation?
+    private static var panelSleep: OPDPanelSleep?
     private static var covered = false
     private static var unavailable = false
     private static var activity: NSObjectProtocol?
@@ -124,6 +129,33 @@ private enum OPDLockDisplay {
     }
 
     static var awaitingWake: Bool { active != nil && !covered && active?.switching == false }
+    static var idle: Bool { active == nil }
+
+    // Bind the intent only to a new display ticket, after obtaining the
+    // switch latch. Neither a normal lock nor a system sleep can create it.
+    static func startPanelSleep() -> Bool {
+        guard idle, phase == 0,
+              let request = OPDPanelSleep(uid: geteuid(),
+                  session: CGSessionCopyCurrentDictionary() as? [String: Any],
+                  board: OPDNativeSleepPolicy.board(), now: ProcessInfo.processInfo.systemUptime)
+        else { return false }
+        prepare(sleep: false)
+        guard covered, phase == 2 else {
+            finish(reason: "cover_failed")
+            return false
+        }
+        panelSleep = request
+        NSLog("OPD panel sleep preparing login")
+        return true
+    }
+
+    static func cancelPanelSleep() {
+        guard panelSleep != nil else { return }
+        panelSleep = nil
+        NSLog("OPD panel sleep superseded")
+    }
+
+    static func noteResignation() { panelSleep?.noteResignation() }
 
     private static func send(_ cmd: OPDLockPresentation.Command,
                              _ item: OPDLockPresentation) -> Bool {
@@ -169,7 +201,39 @@ private enum OPDLockDisplay {
             guard active?.ticket == ticket else { return }
             let session = CGSessionCopyCurrentDictionary() as? [String: Any]
             let console = session?[kCGSessionOnConsoleKey as String] as? Bool
-            if active?.canReveal(now: ProcessInfo.processInfo.systemUptime, onConsole: console) == true {
+            let now = ProcessInfo.processInfo.systemUptime
+            let ready = active?.canReveal(now: now, onConsole: console) == true
+            if var request = panelSleep {
+                let decision = request.observe(now: now, current: OPDNativeSleepPolicy.board(),
+                    covered: phase == 2, session: session, ready: ready,
+                    lockedUsers: ready ? OPDNativeSleepPolicy.lockedUsers() : nil)
+                panelSleep = nil
+                switch decision {
+                case .wait:
+                    panelSleep = request
+                    observe(ticket, attempt: attempt + 1)
+                    return
+                case .sleep:
+                    NSLog("OPD panel sleep login ready ms=%d", Int((now - request.start) * 1000))
+                    // Consume the intent before calling IOPM. A real panel
+                    // power-off consumes the cover. The kernel's independent
+                    // 4.5 s deadline restores it if descent is cancelled.
+                    let accepted = OPDPanelPower.requestSleep()
+                    if active?.ticket == ticket {
+                        finish(reason: accepted ? "sleep" : "sleep_failed", handoff: accepted)
+                    }
+                    return
+                case .cancel:
+                    NSLog("OPD panel sleep cancelled")
+                    if now - request.start >= 4,
+                       request.unchangedDesktop(session: session, current: OPDNativeSleepPolicy.board()) {
+                        OPDUnlockDaemonClient.panelSwitchIgnored(request)
+                        if active?.ticket == ticket { finish(reason: "switch_ignored") }
+                        return
+                    }
+                }
+            }
+            if ready {
                 finish(reason: "console")
             } else if attempt >= 73 {
                 finish(reason: "timeout")
@@ -179,16 +243,17 @@ private enum OPDLockDisplay {
         }
     }
 
-    static func finish(reason: String) {
+    static func finish(reason: String, handoff: Bool = false) {
         guard Thread.isMainThread, let item = active else { return }
         active = nil
+        panelSleep = nil
         covered = false
         if let running = activity {
             ProcessInfo.processInfo.endActivity(running)
             activity = nil
         }
         NSLog("OPD display release reason=%@", reason)
-        _ = send(.release, item)
+        if !handoff { _ = send(.release, item) }
     }
 }
 
@@ -275,7 +340,7 @@ final class OPDUnlockDaemonClient {
     private static var statusQuery = OPDLockStatusQuery()
     /// Latched `true` once per lock cycle so `SACSwitchToLoginWindow()` can NEVER be
     /// re-entered while a prior 3–5 s Fast User Switching transition is still in flight.
-    /// Cleared only on `com.apple.screenIsUnlocked` or `sessionDidBecomeActiveNotification`.
+    /// Cleared on unlock, activation, or a verified failed panel handoff on the original desktop.
     private static var switchedForCurrentLock: Bool = false
     /// Tracks whether the display is currently asleep (`NSWorkspace.screensDidSleepNotification`).
     /// Calling `SACSwitchToLoginWindow()` while Display Sleep is active (or while WindowServer's
@@ -344,6 +409,7 @@ final class OPDUnlockDaemonClient {
     // During descent only remember eligibility. Even an explicit native lock
     // can cause user activity while the display and keyboard are powering down.
     static func noteSystemWillSleep() -> Bool {
+        OPDLockDisplay.cancelPanelSleep()
         let session = OPDNativeSleepPolicy.console()
         let eligible = session.owner && !session.locked &&
                        OPDNativeSleepPolicy.immediate() == true
@@ -474,6 +540,7 @@ final class OPDUnlockDaemonClient {
     }
 
     static func noteSessionResigned() {
+        OPDLockDisplay.noteResignation()
         cacheLock.lock()
         sleepCycle.end()
         pendingSwitchOnDisplayWake = false
@@ -484,6 +551,7 @@ final class OPDUnlockDaemonClient {
     }
 
     static func noteDisplayDidSleep() {
+        OPDLockDisplay.cancelPanelSleep()
         cacheLock.lock()
         displayIsAsleep = true
         sleepCycle.displayChanged(lit: false)
@@ -667,6 +735,45 @@ final class OPDUnlockDaemonClient {
         performLoginWindowSwitch(source: "trigger_lock", direct: true)
     }
 
+    // The only entry that starts loginwindow *before* requesting sleep.
+    // Normal sleep respects the user's grace period, including Never.
+    static func triggerPanelSleep() {
+        let session = OPDNativeSleepPolicy.console()
+        guard Thread.isMainThread, session.owner, !session.locked, OPDLockDisplay.idle,
+              !displayIsObscured() else { return }
+        guard canRequestDirectLock, OPDNativeSleepPolicy.immediate() == true,
+              OPDLockDisplay.phase == 0 else {
+            NSLog("OPD panel sleep native")
+            _ = OPDPanelPower.requestSleep()
+            return
+        }
+        performLoginWindowSwitch(source: "panel_sleep", direct: true, panelSleep: true)
+    }
+
+    // A refused void SAC call emits neither a resignation nor an unlock.
+    // Keep the latch through a single native lock so its notifications do
+    // not attempt another switch. Never retry sleep. If even that lock was
+    // ignored, let the next explicit action proceed on this same desktop.
+    fileprivate static func panelSwitchIgnored(_ request: OPDPanelSleep) {
+        cacheLock.lock()
+        let generation = wakeRetryGeneration
+        let latched = switchedForCurrentLock
+        cacheLock.unlock()
+        guard latched else { return }
+        if ProcessInfo.processInfo.systemUptime - request.start < 5 && !displayIsObscured() {
+            NSLog("OPD panel sleep switch ignored, requesting native lock")
+            requestNativeLock()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            guard OPDLockDisplay.idle, request.unchangedDesktop(
+                session: CGSessionCopyCurrentDictionary() as? [String: Any],
+                current: OPDNativeSleepPolicy.board()) else { return }
+            cacheLock.lock()
+            if wakeRetryGeneration == generation { switchedForCurrentLock = false }
+            cacheLock.unlock()
+        }
+    }
+
     // A pending switch must survive display sleep, but not a later unlock or
     // session change. A transient curtain may clear without a wake notification.
     private static func deferSwitchWhileObscured(source: String, awaitingLock: Bool = false) -> Bool {
@@ -715,7 +822,8 @@ final class OPDUnlockDaemonClient {
     }
 
     private static func performLoginWindowSwitch(source: String, direct: Bool = false,
-                                                 wake: UInt64? = nil, confirmedWake: Bool = false) {
+                                                 wake: UInt64? = nil, confirmedWake: Bool = false,
+                                                 panelSleep: Bool = false) {
         guard let switchToLogin = sacSwitchToLoginWindowFn, tryAcquireLockSwitchLatch() else { return }
         // Also cover a lock first confirmed by a retry or the focus watcher.
         if !direct && (confirmedWake || (OPDNativeSleepPolicy.personalConsole() && OPDNativeSleepPolicy.locked())) {
@@ -757,7 +865,18 @@ final class OPDUnlockDaemonClient {
             cacheLock.lock()
             switchedForCurrentLock = false
             cacheLock.unlock()
-            if direct && OPDNativeSleepPolicy.personalConsole() { requestNativeLock() }
+            if direct && !panelSleep && OPDNativeSleepPolicy.personalConsole() { requestNativeLock() }
+            return
+        }
+        if panelSleep && (current.locked || !canRequestDirectLock || !OPDLockDisplay.startPanelSleep()) {
+            cacheLock.lock()
+            switchedForCurrentLock = false
+            cacheLock.unlock()
+            let latest = OPDNativeSleepPolicy.console()
+            if latest.owner && !latest.locked && !displayIsObscured() {
+                NSLog("OPD panel sleep native before switch")
+                _ = OPDPanelPower.requestSleep()
+            }
             return
         }
         OPDLockDisplay.switching()

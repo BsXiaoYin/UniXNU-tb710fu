@@ -932,6 +932,90 @@ struct OPDStandbyEdge: Equatable {
     }
 }
 
+// One explicit tap can authorize one sleep, only after loginwindow took
+// over the same user's console. A resignation notification alone also
+// occurs while switching between two users, so it is insufficient.
+struct OPDPanelSleep {
+    enum Decision { case wait, cancel, sleep }
+    let uid, audit: UInt32
+    let board: OPDStandbyEdge
+    let start: TimeInterval
+    private var departed = false
+    private var resigned = false
+    private var login: (audit: UInt32, since: TimeInterval)?
+    private var finished = false
+
+    private static func number(_ value: Any?) -> UInt32? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(),
+              n.doubleValue == Double(n.uint32Value) else { return nil }
+        return n.uint32Value
+    }
+
+    init?(uid: UInt32, session: [String: Any]?, board: OPDStandbyEdge?, now: TimeInterval) {
+        guard uid > 0, let board, board.lit, board.entries == board.restores,
+              let session, session["kCGSSessionOnConsoleKey"] as? Bool == true,
+              session["kCGSessionLoginDoneKey"] as? Bool == true,
+              session["CGSSessionScreenIsLocked"] as? Bool != true,
+              Self.number(session["kCGSSessionUserIDKey"]) == uid,
+              let audit = Self.number(session["kCGSSessionAuditIDKey"]), audit > 0 else { return nil }
+        self.uid = uid
+        self.audit = audit
+        self.board = board
+        self.start = now
+    }
+
+    mutating func noteResignation() { resigned = true }
+
+    func unchangedDesktop(session: [String: Any]?, current: OPDStandbyEdge?) -> Bool {
+        !departed && !resigned && current == board &&
+            session?["kCGSSessionOnConsoleKey"] as? Bool == true &&
+            session?["kCGSessionLoginDoneKey"] as? Bool == true &&
+            session?["CGSSessionScreenIsLocked"] as? Bool != true &&
+            Self.number(session?["kCGSSessionUserIDKey"]) == uid &&
+            Self.number(session?["kCGSSessionAuditIDKey"]) == audit
+    }
+
+    // kCGSSessionOnConsoleKey is false on the departing desktop. The
+    // desktop's own ScreenIsLocked flag can disappear after a user switch.
+    mutating func observe(now: TimeInterval, current: OPDStandbyEdge?, covered: Bool,
+                          session: [String: Any]?, ready: Bool,
+                          lockedUsers: [[String: Any]]?) -> Decision {
+        guard !finished else { return .cancel }
+        finished = true
+        guard now >= start, now - start < 4.0, covered, current == board else { return .cancel }
+        let on = session?["kCGSSessionOnConsoleKey"] as? Bool
+        if on == false { departed = true }
+        if departed && on == true { return .cancel }
+        if !ready {
+            login = nil
+            finished = false
+            return .wait
+        }
+        guard on == false, session?["kCGSessionLoginDoneKey"] as? Bool == true,
+              Self.number(session?["kCGSSessionUserIDKey"]) == uid,
+              Self.number(session?["kCGSSessionAuditIDKey"]) == audit,
+              let users = lockedUsers else { return .cancel }
+        let front = users.filter { $0["kCGSSessionOnConsoleKey"] as? Bool == true }
+        let owner = users.filter { Self.number($0["kCGSSessionAuditIDKey"]) == audit }
+        guard front.count == 1, let screen = front.first,
+              Self.number(screen["kCGSSessionUserIDKey"]) == 0,
+              screen["kCGSessionLoginDoneKey"] as? Bool == false,
+              let next = Self.number(screen["kCGSSessionAuditIDKey"]), next > 0, next != audit,
+              owner.count == 1, let old = owner.first,
+              Self.number(old["kCGSSessionUserIDKey"]) == uid,
+              old["kCGSessionLoginDoneKey"] as? Bool == true,
+              old["kCGSSessionOnConsoleKey"] as? Bool == false else { return .cancel }
+        if let login {
+            guard next == login.audit else { return .cancel }
+            if now - login.since >= 0.13 { return .sleep }
+        } else {
+            login = (next, now)
+        }
+        finished = false
+        return .wait
+    }
+}
+
 // A switch to loginwindow while powerd parks the display can cancel sleep.
 // Only a matching system resume plus a visible panel ends this hold.
 struct OPDSleepLockCycle {

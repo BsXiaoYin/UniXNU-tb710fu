@@ -57,6 +57,64 @@ struct InteractionCoreSwiftTest {
         print("PASS: interaction_core_swift_test (9/9 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + multi-display + pen + lock/focus)")
     }
 
+    private static func testPanelSleep() {
+        typealias Row = [String: Any]
+        func seat(_ uid: Int, _ audit: Int, _ on: Bool, _ done: Bool) -> Row {
+            ["kCGSSessionUserIDKey": uid, "kCGSSessionAuditIDKey": audit,
+             "kCGSSessionOnConsoleKey": on, "kCGSessionLoginDoneKey": done]
+        }
+        let desktop = seat(501, 1001, true, true)
+        let old = seat(501, 1001, false, true)
+        let login = seat(0, 1002, true, false)
+        let edge = "v=1 off=0 ready=1 setup_err=0 entries=4 restores=4 powered="
+        let board = OPDStandbyEdge(edge + "5")!
+        let other = OPDStandbyEdge(edge + "6")!
+        for bad in [old, login, seat(501, 0, true, true), seat(502, 1003, true, true),
+                    desktop.merging(["CGSSessionScreenIsLocked": true]) { _, b in b }] {
+            check(OPDPanelSleep(uid: 501, session: bad, board: board, now: 1) == nil, "desktop only")
+        }
+        let tap = OPDPanelSleep(uid: 501, session: desktop, board: board, now: 1)!
+        var ignored = tap
+        check(ignored.observe(now: 5, current: board, covered: true, session: desktop,
+                              ready: false, lockedUsers: nil) == .cancel, "no login by deadline")
+        check(ignored.unchangedDesktop(session: desktop, current: board), "native fallback on ignored switch")
+        check(!ignored.unchangedDesktop(session: desktop, current: other), "no fallback after wake")
+        ignored.noteResignation()
+        check(!ignored.unchangedDesktop(session: desktop, current: board), "no fallback after resignation")
+        var intent = tap
+        check(intent.observe(now: 1.1, current: board, covered: true, session: desktop, ready: false,
+                             lockedUsers: nil) == .wait, "slow session handoff")
+        check(intent.observe(now: 2.8, current: board, covered: true, session: old, ready: false,
+                             lockedUsers: [login, old]) == .wait, "wait for stable departure")
+        check(intent.observe(now: 3.0, current: board, covered: true, session: old, ready: true,
+                             lockedUsers: [login, old]) == .wait, "first login sample")
+        let pending = intent
+        check(!pending.unchangedDesktop(session: desktop, current: board), "never re-lock a returning user")
+        check(intent.observe(now: 3.20, current: board, covered: true, session: old, ready: true,
+                             lockedUsers: [old, login]) == .sleep, "one same-console sleep")
+        check(intent.observe(now: 3.40, current: board, covered: true, session: old, ready: true,
+                             lockedUsers: [old, login]) == .cancel, "never replay")
+        let wrongUser = seat(502, 1003, true, true)
+        let replaced = seat(0, 1004, true, false)
+        let cases: [(Double, OPDStandbyEdge?, Bool, Row?, [Row]?)] = [
+            (3.2, nil, true, old, [old, login]), (3.2, other, true, old, [old, login]),
+            (3.2, board, false, old, [old, login]), (5, board, true, old, [old, login]),
+            (3.2, board, true, desktop, [desktop]), (3.2, board, true, old, nil),
+            (3.2, board, true, old, [login]), (3.2, board, true, old, [old, wrongUser]),
+            (3.2, board, true, old, [old, login, wrongUser]), (3.2, board, true, old, [old, replaced]),
+            (3.2, board, true, seat(501, 1010, false, true), [old, login]),
+            (3.2, board, true, old, [old, seat(0, 1002, true, true)])
+        ]
+        for (now, current, cover, user, users) in cases {
+            var stale = pending
+            check(stale.observe(now: now, current: current, covered: cover, session: user,
+                                ready: true, lockedUsers: users) == .cancel, "discard changed state")
+            check(stale.observe(now: 3.6, current: board, covered: true, session: old,
+                                ready: true, lockedUsers: [old, login]) == .cancel, "no delayed sleep")
+        }
+        print("PASS panel sleep: one locked login, \(cases.count) cancellations, no replays")
+    }
+
     private static func testBoardWake() {
         let prefix = "v=1 off=0 edges=10 ready=1 setup_err=0 "
         let raw = prefix + "entries=2 restores=2 powered=3 phase=5 reason=1"
@@ -207,6 +265,7 @@ struct InteractionCoreSwiftTest {
         print("PASS direct OPD wake: single handoff, fallback, curtain, unlock, ownership and policy")
 
         testBoardWake()
+        testPanelSleep()
 
         var display = OPDLockPresentation(ticket: 0x1fffffff)
         check(display.word(.arm) == Int32.max - 2 && display.word(.cover) == Int32.max - 1 &&
