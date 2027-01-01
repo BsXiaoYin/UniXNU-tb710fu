@@ -172,6 +172,23 @@ struct InteractionCoreSwiftTest {
         check(!display.canReveal(now: 3.0, onConsole: false), "wait for compositor")
         check(display.canReveal(now: 3.1, onConsole: false), "stable console handoff")
         print("PASS lock presentation: ticket, missing session, transient and stable departure")
+        var row: [String: Any] = ["kCGSSessionOnConsoleKey": true, "kCGSessionLoginDoneKey": true,
+                                  "kCGSSessionUserIDKey": 501]
+        func registry(_ users: [[String: Any]]) -> Bool {
+            OPDLockPresentation.lockedConsole(users, uid: 501, now: 1000)
+        }
+        check(!registry([row]), "sleep bit alone never covers")
+        row["CGSSessionScreenLockedTime"] = 1001
+        check(!registry([row]), "future deadline")
+        row["CGSSessionScreenLockedTime"] = 1000
+        check(registry([row]) && !registry([row, row]), "unique active expired deadline")
+        row["CGSSessionScreenLockedTime"] = true
+        check(!registry([row]), "reject malformed deadline")
+        row["CGSSessionScreenIsLocked"] = true
+        check(registry([row]), "explicit system lock")
+        row["kCGSSessionUserIDKey"] = 502
+        check(!registry([row]), "unrelated session")
+        print("PASS lock edge: power, policy, deadline, explicit lock and console owner")
         check(OPDLoginStatus().coldBoot == .unknown, "missing login fields")
         check(OPDLoginStatus(system: true, boot: nil, used: false).coldBoot == .unknown, "old daemon")
         check(OPDLoginStatus(system: false, boot: true, used: false).coldBoot == .inactive, "system login off")

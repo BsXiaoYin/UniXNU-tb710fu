@@ -1007,6 +1007,22 @@ struct OPDLockPresentation {
 
     func word(_ command: Command) -> Int32 { (ticket << 2) | command.rawValue }
 
+    // IOConsoleLocked alone is also set during a sleep transition. Require
+    // the active user's lock flag or an actual expired lock deadline.
+    static func lockedConsole(_ users: [[String: Any]], uid: UInt32, now: TimeInterval) -> Bool {
+        guard uid != 0 else { return false }
+        let active = users.filter { $0["kCGSSessionOnConsoleKey"] as? Bool == true }
+        guard active.count == 1, let row = active.first,
+              row["kCGSessionLoginDoneKey"] as? Bool == true,
+              let id = row["kCGSSessionUserIDKey"] as? NSNumber, id.int64Value == Int64(uid) else {
+            return false
+        }
+        if row["CGSSessionScreenIsLocked"] as? Bool == true { return true }
+        guard let time = row["CGSSessionScreenLockedTime"] as? NSNumber,
+              CFGetTypeID(time) == CFNumberGetTypeID() else { return false }
+        return time.doubleValue > 0 && time.doubleValue <= now
+    }
+
     mutating func beginSwitch() { switching = true }
 
     mutating func canReveal(now: TimeInterval, onConsole: Bool?) -> Bool {

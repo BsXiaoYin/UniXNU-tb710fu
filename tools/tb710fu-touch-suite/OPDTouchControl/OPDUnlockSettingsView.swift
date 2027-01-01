@@ -7,6 +7,7 @@ import AppKit
 import Combine
 import Darwin
 import Foundation
+import IOKit
 import SwiftUI
 
 private let kUnlockBlue = Color(red: 0.04, green: 0.52, blue: 1.0)
@@ -53,6 +54,49 @@ enum OPDNativeSleepPolicy {
     static func locked() -> Bool {
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         return session?["CGSSessionScreenIsLocked"] as? Bool == true
+    }
+}
+
+// IOService publishes the console lock time before the distributed message
+// on some menu-lock paths. This listener only requests a display transition.
+// The original CG session checks remain the sole gate for switching users.
+final class OPDConsoleDisplayObserver {
+    private var port: IONotificationPortRef?
+    private var token: io_object_t = 0
+
+    init?() {
+        let platform = IOServiceGetMatchingService(kIOMainPortDefault,
+            IOServiceMatching("IOPlatformExpertDevice"))
+        guard platform != 0 else { return nil }
+        defer { IOObjectRelease(platform) }
+        guard let source = IONotificationPortCreate(kIOMainPortDefault) else { return nil }
+        let rc = IOServiceAddInterestNotification(source, platform, "IOConsoleSecurityInterest",
+            { _, _, _, _ in OPDConsoleDisplayObserver.changed() }, nil, &token)
+        guard rc == KERN_SUCCESS, token != 0 else {
+            IONotificationPortDestroy(source)
+            return nil
+        }
+        port = source
+        IONotificationPortSetDispatchQueue(source, DispatchQueue.main)
+    }
+
+    private static func changed() {
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        guard root != 0 else { return }
+        defer { IOObjectRelease(root) }
+        func value(_ key: String) -> Any? {
+            IORegistryEntryCreateCFProperty(root, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        }
+        guard value("IOConsoleLocked") as? Bool == true,
+              let rows = value("IOConsoleUsers") as? [[String: Any]],
+              OPDLockPresentation.lockedConsole(rows, uid: geteuid(), now: Date().timeIntervalSince1970)
+        else { return }
+        OPDUnlockDaemonClient.coverConfirmedLock(registry: true)
+    }
+
+    deinit {
+        if token != 0 { IOObjectRelease(token) }
+        if let port { IONotificationPortDestroy(port) }
     }
 }
 
@@ -494,14 +538,15 @@ final class OPDUnlockDaemonClient {
 
     // The distributed message can precede the actual lock flag. Never
     // darken a desktop on the basis of an unverified notification.
-    static func coverConfirmedLock() {
+    static func coverConfirmedLock(registry: Bool = false) {
         guard canRequestDirectLock else { return }
         cacheLock.lock()
         let skip = switchedForCurrentLock || displayIsAsleep ||
             sleepCycle.holdsSwitch(now: ProcessInfo.processInfo.systemUptime)
         cacheLock.unlock()
-        guard !skip, OPDNativeSleepPolicy.personalConsole(), OPDNativeSleepPolicy.locked(),
+        guard !skip, OPDNativeSleepPolicy.personalConsole(), registry || OPDNativeSleepPolicy.locked(),
               OPDNativeSleepPolicy.panelLit() == true else { return }
+        NSLog("OPD display lock edge registry=%d", registry ? 1 : 0)
         OPDLockDisplay.prepare(sleep: false)
     }
 

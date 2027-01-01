@@ -632,6 +632,7 @@ private final class OPDSleepBackdrop {
 @MainActor
 final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private let store = TouchControlStore()
+    private var consoleDisplayObserver: OPDConsoleDisplayObserver?
     private let telemetry = OPDTelemetryStore()
     private var kbdController: OPDKeyboardController?
     private var focusMonitor: OPDFocusMonitor?
@@ -845,6 +846,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         // Use .deliverImmediately (NOT default .coalesce) so distnoted never holds
         // com.apple.screenIsLocked until the user wakes/taps the native lock screen!
+        consoleDisplayObserver = OPDConsoleDisplayObserver()
+        NSLog("OPD display observing=%d", consoleDisplayObserver == nil ? 0 : 1)
         dnc.addObserver(
             self,
             selector: #selector(handleScreenIsLockedNotification(_:)),
@@ -1032,6 +1035,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        consoleDisplayObserver = nil
         OPDAudioIdleService.requestRelease()
         lockKeyboard?.stop()
         penRefresh?.stop()
