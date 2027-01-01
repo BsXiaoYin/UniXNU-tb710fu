@@ -992,6 +992,35 @@ struct OPDSleepLockCycle {
     }
 }
 
+// A display ticket has no authority to lock or unlock a session. The kernel
+// owns the hard timeout. This state only decides when to reveal it early.
+struct OPDLockPresentation {
+    enum Command: Int32 { case release = 0, arm = 1, cover = 2 }
+    let ticket: Int32
+    private var departedAt: TimeInterval?
+    private(set) var switching = false
+
+    init(ticket: Int32) {
+        precondition((1...0x1fffffff).contains(ticket))
+        self.ticket = ticket
+    }
+
+    func word(_ command: Command) -> Int32 { (ticket << 2) | command.rawValue }
+
+    mutating func beginSwitch() { switching = true }
+
+    mutating func canReveal(now: TimeInterval, onConsole: Bool?) -> Bool {
+        // Session resignation can precede a console change. A missing
+        // dictionary or a brief change of owner is not a completed switch.
+        guard switching, onConsole == false else {
+            departedAt = nil
+            return false
+        }
+        guard let first = departedAt else { departedAt = now; return false }
+        return now - first >= 0.16
+    }
+}
+
 enum OPDLockWakeAction: Equatable {
     case cancel, redirect
     case retry(after: TimeInterval)

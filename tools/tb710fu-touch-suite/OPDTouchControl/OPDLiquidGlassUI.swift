@@ -596,15 +596,23 @@ private final class OPDSleepBackdrop {
         cover.isReleasedWhenClosed = false
         panel = cover
         cover.orderFrontRegardless()
-        // A cancelled sleep must not leave a blank panel on a live desktop.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self, weak cover] in
-            guard let cover, self?.panel === cover else { return }
-            if OPDNativeSleepPolicy.panelLit() != false { self?.dismiss() }
-        }
-        expire(after: 15)
+        // On this board WindowServer can take over two seconds to begin
+        // display sleep. Retain the desktop background across a real off
+        // edge but bound it on cancelled sleep and on missing wake messages.
+        checkDescent(cover, remaining: 12)
+        expire(after: 45)
     }
 
-    func expire(after seconds: TimeInterval = 0.55) {
+    private func checkDescent(_ cover: NSPanel, remaining: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak cover] in
+            guard let self, let cover, self.panel === cover else { return }
+            if OPDNativeSleepPolicy.panelLit() == false { return }
+            if remaining > 1 { self.checkDescent(cover, remaining: remaining - 1) }
+            else { self.dismiss() }
+        }
+    }
+
+    func expire(after seconds: TimeInterval = 4.5) {
         guard let panel else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self, weak panel] in
             if let panel, self?.panel === panel { self?.dismiss() }
@@ -859,7 +867,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             powerObservers.append(wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     if sleeping {
-                        if OPDUnlockDaemonClient.noteSystemWillSleep() { self?.sleepBackdrop.show() }
+                        if OPDUnlockDaemonClient.noteSystemWillSleep() {
+                            OPDUnlockDaemonClient.armDisplayForSleep()
+                            self?.sleepBackdrop.show()
+                        }
                     } else {
                         OPDAudioIdleService.requestRelease()
                         OPDUnlockDaemonClient.noteSystemDidWake()
@@ -980,6 +991,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleScreenIsLockedNotification(_ note: Notification) {
+        OPDUnlockDaemonClient.coverConfirmedLock()
         Task { @MainActor [weak self] in
             self?.focusMonitor?.screenLockChanged(true)
             self?.transitionController?.dismiss()
