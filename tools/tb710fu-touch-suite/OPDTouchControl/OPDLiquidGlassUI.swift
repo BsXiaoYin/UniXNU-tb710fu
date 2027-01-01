@@ -574,6 +574,49 @@ final class OPDGlassPanelController {
     }
 }
 
+// Cover the old desktop frame during a system-sleep transition only. This
+// window owns no input or authentication UI and stays below system login UI.
+@MainActor
+private final class OPDSleepBackdrop {
+    private var panel: NSPanel?
+
+    func show() {
+        dismiss()
+        guard let screen = opdBuiltinNSScreen() else { return }
+        let cover = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        cover.hidesOnDeactivate = false
+        cover.ignoresMouseEvents = true
+        cover.hasShadow = false
+        cover.isOpaque = true
+        cover.backgroundColor = .black
+        cover.level = .popUpMenu
+        cover.animationBehavior = .none
+        cover.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle]
+        cover.isReleasedWhenClosed = false
+        panel = cover
+        cover.orderFrontRegardless()
+        // A cancelled sleep must not leave a blank panel on a live desktop.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self, weak cover] in
+            guard let cover, self?.panel === cover else { return }
+            if OPDNativeSleepPolicy.panelLit() != false { self?.dismiss() }
+        }
+        expire(after: 15)
+    }
+
+    func expire(after seconds: TimeInterval = 0.55) {
+        guard let panel else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self, weak panel] in
+            if let panel, self?.panel === panel { self?.dismiss() }
+        }
+    }
+
+    func dismiss() {
+        panel?.orderOut(nil)
+        panel = nil
+    }
+}
+
 // -----------------------------------------------------------------------------
 // AppDelegate + Entry Point
 // -----------------------------------------------------------------------------
@@ -598,6 +641,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var screenSleepObserver: NSObjectProtocol?
     private var screenWakeObserver: NSObjectProtocol?
     private var powerObservers: [NSObjectProtocol] = []
+    private let sleepBackdrop = OPDSleepBackdrop()
     private var lockKeyboard: OPDLockKeyboard?
     private var penRefresh: LenovoPenRefresh?
 
@@ -813,13 +857,14 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         for (name, sleeping) in [(NSWorkspace.willSleepNotification, true),
                                  (NSWorkspace.didWakeNotification, false)] {
             powerObservers.append(wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                if sleeping {
-                    OPDUnlockDaemonClient.noteSystemWillSleep()
-                } else {
-                    OPDAudioIdleService.requestRelease()
-                    OPDUnlockDaemonClient.noteSystemDidWake()
-                }
                 MainActor.assumeIsolated {
+                    if sleeping {
+                        if OPDUnlockDaemonClient.noteSystemWillSleep() { self?.sleepBackdrop.show() }
+                    } else {
+                        OPDAudioIdleService.requestRelease()
+                        OPDUnlockDaemonClient.noteSystemDidWake()
+                        self?.sleepBackdrop.expire()
+                    }
                     self?.telemetry.penAssist.systemSleepChanged(sleeping)
                     self?.telemetry.audioOutput.polling.systemSleeping = sleeping
                 }
@@ -832,6 +877,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             OPDAudioIdleService.requestRelease()
             MainActor.assumeIsolated {
+                self?.sleepBackdrop.dismiss()
                 self?.focusMonitor?.desktopSessionBecameActive()
                 if self?.focusMonitor?.isSessionScreenLocked() == false {
                     self?.kbdController?.desktopAudioRestored()
@@ -846,6 +892,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             OPDUnlockDaemonClient.noteSessionResigned()
             MainActor.assumeIsolated {
+                self?.sleepBackdrop.dismiss()
                 self?.focusMonitor?.desktopSessionResigned()
                 self?.transitionController?.dismiss()
                 self?.kbdController?.hide(animated: false, manual: false)
@@ -865,9 +912,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             forName: NSWorkspace.screensDidWakeNotification,
             object: nil,
             queue: .main
-        ) { _ in
+        ) { [weak self] _ in
             OPDAudioIdleService.requestRelease()
             OPDUnlockDaemonClient.noteDisplayDidWake()
+            MainActor.assumeIsolated { self?.sleepBackdrop.expire() }
         }
         // Start checking at Ctrl+Cmd+Q. The system lock still needs to be confirmed.
         lockKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] ev in
@@ -954,6 +1002,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             self.focusMonitor?.screenLockChanged(false)
+            self.sleepBackdrop.dismiss()
             self.penRefresh?.setLocked(false)
             self.telemetry.setDesktopPaused("lock", false)
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")

@@ -206,17 +206,18 @@ final class OPDUnlockDaemonClient {
 
     // During descent only remember eligibility. Even an explicit native lock
     // can cause user activity while the display and keyboard are powering down.
-    static func noteSystemWillSleep() {
+    static func noteSystemWillSleep() -> Bool {
         let eligible = OPDNativeSleepPolicy.personalConsole() && !OPDNativeSleepPolicy.locked() &&
                        OPDNativeSleepPolicy.immediate() == true
         cacheLock.lock()
         guard sleepCycle.announce(now: ProcessInfo.processInfo.systemUptime, eligible: eligible) else {
             cacheLock.unlock()
-            return
+            return false
         }
         wakeRetryGeneration &+= 1
         cacheLock.unlock()
         NSLog("OPD sleep hold armed=%d", eligible ? 1 : 0)
+        return eligible && canRequestDirectLock
     }
 
     static func noteSystemDidWake() {
@@ -232,30 +233,29 @@ final class OPDUnlockDaemonClient {
         cacheLock.unlock()
         guard active else { return }
         let lit = OPDNativeSleepPolicy.panelLit()
-        // Start the native lock before waiting for the WindowServer curtain
-        // or enumerating windows. The OPD handoff stays behind both gates.
-        if lit != false {
-            let ownSession = OPDNativeSleepPolicy.personalConsole()
-            let alreadyLocked = ownSession && OPDNativeSleepPolicy.locked()
-            let zeroGrace = ownSession && !alreadyLocked ? OPDNativeSleepPolicy.immediate() : nil
-            cacheLock.lock()
-            let start = sleepCycle.takeNativeRequest(ticket, now: ProcessInfo.processInfo.systemUptime,
-                panelLit: lit, owner: ownSession, locked: alreadyLocked, immediate: zeroGrace,
-                switching: switchedForCurrentLock)
-            cacheLock.unlock()
-            if start {
-                NSLog("OPD sleep resume native lock")
-                requestNativeLock()
-            }
-        }
+        // A real, unobscured wake can use the same loginwindow entry as
+        // the lock button. Never switch under the WindowServer sleep curtain.
         let visible = lit != false && !tabletDisplayIsAsleep() && !hasActiveSleepCurtainWindow()
-        let owner = visible && OPDNativeSleepPolicy.personalConsole()
+        let owner = lit != false && OPDNativeSleepPolicy.personalConsole()
         let locked = owner && OPDNativeSleepPolicy.locked()
         let immediate = owner && !locked ? OPDNativeSleepPolicy.immediate() : nil
+        let ready = visible && lit == true && canRequestDirectLock
+        cacheLock.lock()
+        // Do not wait for OPD readiness to protect a zero-grace console.
+        let start = sleepCycle.takeNativeRequest(ticket, now: ProcessInfo.processInfo.systemUptime,
+            panelLit: lit, owner: owner, locked: locked, immediate: immediate,
+            switching: switchedForCurrentLock, directReady: ready)
+        cacheLock.unlock()
+        if start {
+            NSLog("OPD sleep resume native lock")
+            requestNativeLock()
+        }
+        let confirmed = locked || (start && OPDNativeSleepPolicy.locked())
         cacheLock.lock()
         let result = sleepCycle.decide(ticket, now: ProcessInfo.processInfo.systemUptime,
-            panelLit: lit, visible: visible, owner: owner, locked: locked, immediate: immediate,
-            switching: switchedForCurrentLock, settled: attempt >= 2)
+            panelLit: lit, visible: visible, owner: owner, locked: confirmed, immediate: immediate,
+            switching: switchedForCurrentLock, settled: attempt >= 2, directReady: ready)
+        let handoff = sleepCycle.generation
         if result != .ignore && result != .wait {
             displayIsAsleep = false
             pendingSwitchOnDisplayWake = false
@@ -276,6 +276,8 @@ final class OPDUnlockDaemonClient {
         case .lock:
             NSLog("OPD sleep resume native lock")
             requestNativeLock()
+        case .direct:
+            performLoginWindowSwitch(source: "system_wake", direct: true, wake: handoff)
         case .locked:
             NSLog("OPD sleep resume confirmed lock")
             switchToLoginWindowIfAuthDBEnabled(source: "system_wake")
@@ -364,6 +366,7 @@ final class OPDUnlockDaemonClient {
 
     static func resetLockSwitchLatch(source: String = "unlock") {
         cacheLock.lock()
+        sleepCycle.end()
         switchedForCurrentLock = false
         pendingSwitchOnDisplayWake = false
         wakeRetryGeneration &+= 1
@@ -476,9 +479,47 @@ final class OPDUnlockDaemonClient {
         performLoginWindowSwitch(source: source)
     }
 
-    private static func performLoginWindowSwitch(source: String, direct: Bool = false) {
+    private static func wakeHandoff(_ ticket: UInt64, allowSwitch: Bool) -> OPDSleepLockCycle.Handoff {
+        let owner = OPDNativeSleepPolicy.personalConsole()
+        let lit = OPDNativeSleepPolicy.panelLit()
+        let locked = owner && OPDNativeSleepPolicy.locked()
+        let grace = owner && !locked ? OPDNativeSleepPolicy.immediate() : nil
+        let clear = allowSwitch && !displayIsObscured()
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return sleepCycle.handoff(ticket, owner: owner, panelLit: lit, locked: locked,
+                                  immediate: grace, ready: clear && cachedAuthDBEnabled == true)
+    }
+
+    private static func performLoginWindowSwitch(source: String, direct: Bool = false, wake: UInt64? = nil) {
         guard let switchToLogin = sacSwitchToLoginWindowFn, tryAcquireLockSwitchLatch() else { return }
-        OPDKeySoundAudioCore.suspendAllSync(timeout: 0.1)
+        OPDKeySoundAudioCore.suspendAllSync(timeout: wake == nil ? 0.1 : 0.025)
+        if let wake {
+            let action = wakeHandoff(wake, allowSwitch: true)
+            guard action == .switchUser else {
+                cacheLock.lock()
+                if sleepCycle.generation == wake { switchedForCurrentLock = false }
+                cacheLock.unlock()
+                if action == .native { requestNativeLock() }
+                if action == .locked {
+                    // Native lock won the race during audio drain. Use the
+                    // normal locked-session checks, including the curtain.
+                    switchToLoginWindowIfAuthDBEnabled(source: "wake_locked_during_drain")
+                }
+                return
+            }
+            NSLog("OPD sleep resume direct login")
+            switchToLogin()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                // If the switch was ignored, protect only the same still
+                // unlocked console. Do not attempt a second session switch.
+                if wakeHandoff(wake, allowSwitch: false) == .native {
+                    NSLog("OPD sleep resume native fallback")
+                    requestNativeLock()
+                }
+            }
+            return
+        }
         // A queued unlock or a new curtain can arrive during audio drain.
         guard OPDNativeSleepPolicy.personalConsole(), !displayIsObscured(),
               direct || OPDNativeSleepPolicy.locked() else {

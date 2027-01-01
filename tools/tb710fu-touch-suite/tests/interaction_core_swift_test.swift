@@ -116,6 +116,48 @@ struct InteractionCoreSwiftTest {
         check(cycle.announce(now: 13, eligible: true) && cycle.holdsSwitch(now: 72.9), "fresh hold")
         check(!cycle.holdsSwitch(now: 73) && cycle.announce(now: 74, eligible: true), "abandoned sleep")
         print("PASS immediate sleep lock: zero grace, confirmed LCD, session, system and display ordering")
+
+        func direct(_ armed: Bool = true, visible: Bool = true, lit: Bool? = true,
+                    owner: Bool = true, locked: Bool = false, grace: Bool? = true,
+                    switching: Bool = false, ready: Bool = true) -> OPDSleepLockCycle.Decision {
+            let ticket = resume(armed)
+            let canSwitch = visible && lit == true && ready
+            let native = cycle.takeNativeRequest(ticket, now: 12, panelLit: lit, owner: owner,
+                locked: locked, immediate: grace, switching: switching, directReady: canSwitch)
+            let decision = cycle.decide(ticket, now: 12, panelLit: lit, visible: visible, owner: owner,
+                locked: locked, immediate: grace, switching: switching, settled: true, directReady: canSwitch)
+            if native {
+                check(decision != .direct && decision != .lock, "never request both locks")
+                return .lock
+            }
+            return decision
+        }
+        check(direct() == .direct, "visible OPD wake skips native request")
+        let handoff = cycle.generation
+        func route(_ ticket: UInt64, owner: Bool = true, lit: Bool? = true, locked: Bool = false,
+                   grace: Bool? = true, ready: Bool = true) -> OPDSleepLockCycle.Handoff {
+            cycle.handoff(ticket, owner: owner, panelLit: lit, locked: locked,
+                          immediate: grace, ready: ready)
+        }
+        check(route(handoff) == .switchUser, "rechecked visible wake")
+        check(route(handoff, ready: false) == .native, "lost readiness or ignored switch")
+        check(route(handoff, locked: true) == .locked, "native lock during audio drain")
+        check(route(handoff, owner: false) == .cancel && route(handoff, lit: false) == .cancel &&
+              route(handoff, lit: nil) == .cancel, "no action off-console or in dark wake")
+        check(route(handoff, grace: nil) == .cancel && route(handoff, grace: false) == .cancel,
+              "policy changed during audio drain")
+        cycle.end()
+        check(route(handoff, ready: false) == .cancel, "unlock cancels timeout")
+        check(direct() == .direct, "next independent wake")
+        let previous = cycle.generation
+        check(direct(false) == .finish && route(previous) == .cancel, "new sleep invalidates old switch")
+        check(direct(visible: false) == .lock, "never switch below WindowServer curtain")
+        check(direct(lit: false) == .wait && direct(lit: nil) == .wait, "wait for LCD evidence")
+        check(direct(owner: false) == .finish && direct(switching: true) == .finish, "handoff ownership")
+        check(direct(grace: nil) == .finish && direct(grace: false) == .finish, "no policy inference")
+        check(direct(locked: true) == .locked, "preserve confirmed lock path")
+        check(direct(ready: false) == .lock, "missing OPD falls back to native")
+        print("PASS direct OPD wake: single handoff, fallback, curtain, unlock, ownership and policy")
         check(OPDLoginStatus().coldBoot == .unknown, "missing login fields")
         check(OPDLoginStatus(system: true, boot: nil, used: false).coldBoot == .unknown, "old daemon")
         check(OPDLoginStatus(system: false, boot: true, used: false).coldBoot == .inactive, "system login off")

@@ -910,7 +910,7 @@ struct OPDSleepLockCycle {
     private var nativeRequested = false
     private(set) var resumed = false
     private(set) var generation: UInt64 = 0
-    enum Decision: Equatable { case ignore, wait, locked, lock, finish }
+    enum Decision: Equatable { case ignore, wait, locked, lock, direct, finish }
     static func immediate(_ value: Any?) -> Bool? {
         guard let n = value as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(),
               ["s", "i", "l", "q", "S", "I", "L", "Q"].contains(String(cString: n.objCType)),
@@ -946,17 +946,18 @@ struct OPDSleepLockCycle {
     // A native lock can be requested under the system curtain. Switching
     // consoles there can strand it. A dark wake alone must not light the LCD.
     mutating func takeNativeRequest(_ ticket: UInt64, now: TimeInterval, panelLit: Bool?,
-                                    owner: Bool, locked: Bool, immediate: Bool?, switching: Bool) -> Bool {
+                                    owner: Bool, locked: Bool, immediate: Bool?, switching: Bool,
+                                    directReady: Bool = false) -> Bool {
         guard ticket == generation, resumed, holdsSwitch(now: now), !nativeRequested,
               eligible, (panelLit ?? displayWake), owner, !locked, immediate == true,
-              !switching else { return false }
+              !switching, !directReady else { return false }
         nativeRequested = true
         return true
     }
 
     mutating func decide(_ ticket: UInt64, now: TimeInterval, panelLit: Bool?, visible: Bool,
                          owner: Bool, locked: Bool, immediate: Bool?, switching: Bool,
-                         settled: Bool) -> Decision {
+                         settled: Bool, directReady: Bool = false) -> Decision {
         guard ticket == generation, resumed, holdsSwitch(now: now) else { return .ignore }
         // The LCD may still be physically dark while CG reports an active screen.
         guard (panelLit ?? displayWake), visible else { return .wait }
@@ -967,7 +968,19 @@ struct OPDSleepLockCycle {
         defer { end() }
         guard owner, !switching else { return .finish }
         if locked { return .locked }
-        return eligible && !nativeRequested && immediate == true ? .lock : .finish
+        guard eligible, !nativeRequested, immediate == true else { return .finish }
+        return directReady && panelLit == true ? .direct : .lock
+    }
+
+    // The login framework call has no result. A different sleep, an unlock
+    // or a session departure invalidates both the dispatch and its fallback.
+    enum Handoff: Equatable { case cancel, switchUser, locked, native }
+    func handoff(_ ticket: UInt64, owner: Bool, panelLit: Bool?, locked: Bool,
+                 immediate: Bool?, ready: Bool) -> Handoff {
+        guard generation == ticket, announced == nil, owner, panelLit == true else { return .cancel }
+        if locked { return .locked }
+        guard immediate == true else { return .cancel }
+        return ready ? .switchUser : .native
     }
 
     mutating func end() {
